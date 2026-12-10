@@ -172,3 +172,4 @@ playbook](/ai-importer/playbook/).
 - [5-minute tour](/start/tour/) — run the chain above on the sample
 - [Authoring guide](/schema/authoring/) — write your own schema by example
 - [Reqloom compared with other API tools](/start/compare/)
+- [Coming from Postman](/guides/postman-alternative/) — move a collection over

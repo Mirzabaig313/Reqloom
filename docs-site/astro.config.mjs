@@ -142,6 +142,10 @@ export default defineConfig({
                             label: "Chain API requests",
                             slug: "guides/chain-api-requests",
                         },
+                        {
+                            label: "Postman alternative",
+                            slug: "guides/postman-alternative",
+                        },
                     ],
                 },
                 {

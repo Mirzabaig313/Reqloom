@@ -58,8 +58,9 @@ reqloom run refund.approve
 ```
 
 You don't have to start over to try it. The importer turns a Postman
-collection or an OpenAPI spec into a runnable schema — see the [importer
-playbook](/ai-importer/playbook/).
+collection or an OpenAPI spec into a runnable schema. Coming from Postman? See
+[Reqloom as a Postman alternative](/guides/postman-alternative/) for how each
+Postman concept maps across and how to move a collection over.
 
 ## Reqloom vs Hurl and Stepci
 
