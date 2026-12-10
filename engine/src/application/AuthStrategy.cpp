@@ -4,6 +4,7 @@
 #include "HeaderMasking.h"
 #include "JsonExtraction.h"
 #include "SecretRedaction.h"
+#include "StepEvidence.h"
 
 #include "../domain/Codecs.h"
 #include "../domain/JsonBodyTemplate.h"
@@ -39,15 +40,11 @@ namespace {
 using namespace codecs;
 using json = nlohmann::json;
 
-[[nodiscard]] std::vector<std::pair<std::string, std::string>> snapshotMaskedRequestHeaders(
+/// The request's headers as sent. The engine's `emit` masks them for the run's surface (by name
+/// and value for an agent run, declared secrets only for a desktop run).
+[[nodiscard]] std::vector<std::pair<std::string, std::string>> snapshotRequestHeaders(
     const HttpRequest& req) {
-    auto masked = maskHeaders(req.headers);
-    std::vector<std::pair<std::string, std::string>> out;
-    out.reserve(masked.size());
-    for (const auto& [k, v] : masked) {
-        out.emplace_back(k, v);
-    }
-    return out;
+    return {req.headers.begin(), req.headers.end()};
 }
 
 [[nodiscard]] std::size_t requestBodySize(const HttpRequest& req) noexcept {
@@ -120,6 +117,9 @@ public:
                 }
             }
 
+            if (deps_.agentOutput) {
+                registerSentCredentials(req, ctx.secretRegistry());
+            }
             if (deps_.emit) {
                 // runId/stepIndex are the parent step's so the timeline groups the auth request
                 // under its op.
@@ -127,7 +127,7 @@ public:
                                            deps_.stepIndex,
                                            req.method,
                                            req.url,
-                                           snapshotMaskedRequestHeaders(req),
+                                           snapshotRequestHeaders(req),
                                            requestBodySize(req),
                                            std::chrono::system_clock::now(),
                                            deps_.exchange});
@@ -135,6 +135,9 @@ public:
 
             req.cancel = deps_.cancel;
             auto response = deps_.http->send(req);
+            if (!response && response.error().code == ErrorCode::HostNotApproved) {
+                return std::unexpected(response.error());
+            }
             if (!response) {
                 return std::unexpected(ReqloomError{ErrorCode::SessionRefreshFailed,
                                                     ErrorClass::Auth,
@@ -147,7 +150,7 @@ public:
                     ResponseReceived{deps_.runId,
                                      deps_.stepIndex,
                                      response->status,
-                                     maskHeaders(response->headers),
+                                     response->headers,
                                      response->body.size(),
                                      response->elapsed,
                                      std::chrono::system_clock::now(),
@@ -160,8 +163,11 @@ public:
             cookies::absorbSetCookies(response->headers, actor.id, ctx, req.url);
 
             if (step.expectStatus && response->status != *step.expectStatus) {
-                const auto excerpt = safeBodyExcerpt(
-                    response->body, &ctx.secretRegistry(), deps_.failureExcerptBytes);
+                const auto excerpt =
+                    safeBodyExcerpt(response->body,
+                                    &ctx.secretRegistry(),
+                                    deps_.failureExcerptBytes,
+                                    deps_.agentOutput ? MaskProfile::Agent : MaskProfile::Display);
                 return std::unexpected(
                     ReqloomError{ErrorCode::SessionRefreshFailed,
                                  ErrorClass::Auth,
@@ -343,7 +349,7 @@ std::expected<ActorSession, ReqloomError> executeOAuth2TokenRequest(
                                   deps.stepIndex,
                                   req.method,
                                   req.url,
-                                  snapshotMaskedRequestHeaders(req),
+                                  snapshotRequestHeaders(req),
                                   requestBodySize(req),
                                   std::chrono::system_clock::now(),
                                   deps.exchange});
@@ -351,6 +357,9 @@ std::expected<ActorSession, ReqloomError> executeOAuth2TokenRequest(
 
     req.cancel = deps.cancel;
     const auto response = http.send(req);
+    if (!response && response.error().code == ErrorCode::HostNotApproved) {
+        return std::unexpected(response.error());
+    }
     if (!response) {
         return std::unexpected(ReqloomError{
             ErrorCode::SessionRefreshFailed,
@@ -363,7 +372,7 @@ std::expected<ActorSession, ReqloomError> executeOAuth2TokenRequest(
         deps.emit(ResponseReceived{deps.runId,
                                    deps.stepIndex,
                                    response->status,
-                                   maskHeaders(response->headers),
+                                   response->headers,
                                    response->body.size(),
                                    response->elapsed,
                                    std::chrono::system_clock::now(),
@@ -373,7 +382,11 @@ std::expected<ActorSession, ReqloomError> executeOAuth2TokenRequest(
 
     if (response->status < 200 || response->status >= 300) {
         // Sensitive fields are masked; a failed token response may still carry a token.
-        const auto excerpt = safeBodyExcerpt(response->body, nullptr, deps.failureExcerptBytes);
+        const auto excerpt =
+            safeBodyExcerpt(response->body,
+                            nullptr,
+                            deps.failureExcerptBytes,
+                            deps.agentOutput ? MaskProfile::Agent : MaskProfile::Display);
         return std::unexpected(ReqloomError{
             ErrorCode::SessionRefreshFailed,
             ErrorClass::Auth,
@@ -1008,12 +1021,15 @@ std::expected<std::map<std::string, std::string>, ReqloomError> runRefresh(
         }
     }
 
+    if (deps.agentOutput) {
+        registerSentCredentials(req, ctx.secretRegistry());
+    }
     if (deps.emit) {
         deps.emit(RequestPrepared{deps.runId,
                                   deps.stepIndex,
                                   req.method,
                                   req.url,
-                                  snapshotMaskedRequestHeaders(req),
+                                  snapshotRequestHeaders(req),
                                   requestBodySize(req),
                                   std::chrono::system_clock::now(),
                                   ExchangeKind::SessionRefresh});
@@ -1021,6 +1037,9 @@ std::expected<std::map<std::string, std::string>, ReqloomError> runRefresh(
 
     req.cancel = deps.cancel;
     auto response = deps.http->send(req);
+    if (!response && response.error().code == ErrorCode::HostNotApproved) {
+        return std::unexpected(response.error());
+    }
     if (!response) {
         return std::unexpected(ReqloomError{ErrorCode::SessionRefreshFailed,
                                             ErrorClass::Auth,
@@ -1031,7 +1050,7 @@ std::expected<std::map<std::string, std::string>, ReqloomError> runRefresh(
         deps.emit(ResponseReceived{deps.runId,
                                    deps.stepIndex,
                                    response->status,
-                                   maskHeaders(response->headers),
+                                   response->headers,
                                    response->body.size(),
                                    response->elapsed,
                                    std::chrono::system_clock::now(),

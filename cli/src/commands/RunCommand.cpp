@@ -6,8 +6,10 @@
 #include "ArgParser.h"
 #include "ByteSizeArgument.h"
 #include "ExitCodes.h"
+#include "HostApprovalPrompt.h"
 #include "PathText.h"
 #include "RunInterrupt.h"
+#include "RunRecording.h"
 
 #include "../output/JUnitRenderer.h"
 #include "../output/JsonRenderer.h"
@@ -17,6 +19,9 @@
 #include <reqloom/engine/Factories.h>
 #include <reqloom/engine/PublicApi.h>
 
+#include <QtCore/QtEnvironmentVariables>
+
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -56,6 +61,9 @@ constexpr std::array kOptions{
     OptionSpec{.name = "--output", .takesValue = true},
     OptionSpec{.name = "--quiet"},
     OptionSpec{.name = "--failure-body-size", .takesValue = true},
+    OptionSpec{.name = "--response-body-size", .takesValue = true},
+    OptionSpec{.name = "--non-interactive"},
+    OptionSpec{.name = "--agent", .takesValue = true},
 };
 
 /// Most operation names listed when the target does not exist.
@@ -70,6 +78,12 @@ struct RunArgs {
     fs::path outputPath;  ///< empty = stdout
     bool quiet{false};
     std::optional<std::size_t> failureExcerptBytes;
+    std::optional<std::size_t> responseBodyBytes;
+    bool nonInteractive{false};
+    /// Hosts `REQLOOM_APPROVED_HOSTS` approves for this run.
+    std::vector<std::string> approvedHosts;
+    /// Who started the run (`--agent`, `REQLOOM_AGENT`, else a person at the CLI).
+    ce::RunInitiator initiator{ce::RunInitiator::Kind::Cli, {}};
 };
 
 void printUsage(std::FILE* stream) {
@@ -90,6 +104,20 @@ void printUsage(std::FILE* stream) {
         "                       Most of the response body quoted in a failure message,\n"
         "                       as bytes or with KiB/MiB (default 4KiB; 0 = none;\n"
         "                       capped at 1MiB). Secrets are masked at any size.\n"
+        "  --response-body-size <size>\n"
+        "                       With --format json, most of each step's response body\n"
+        "                       kept in its `response` field (default 2KiB; 0 = none;\n"
+        "                       capped at 1MiB). Masked before it is cut; never unmasked.\n"
+        "  --non-interactive    Never ask to approve a host, even at a terminal\n"
+        "  --agent <name>       Record the run as started by this agent (default:\n"
+        "                       $REQLOOM_AGENT, else a person at the command line); shown\n"
+        "                       in the Reqloom app, never used to decide anything\n"
+        "Every run is recorded in the project's run history, which the Reqloom app shows;\n"
+        "`reqloom show <run_id> <step>` prints a recorded step, masked like this output.\n"
+        "Credentials, secrets and session cookies go only to hosts a person approved for\n"
+        "this project. At a terminal, run asks (yes/no) the first time; with no terminal\n"
+        "it never asks and the run fails before sending. CI approves hosts for a run with\n"
+        "REQLOOM_APPROVED_HOSTS=[http://|https://]host[:port],... (no scheme means https).\n"
         "With --format json or junit, stdout (or --output) receives exactly one document\n"
         "for every outcome, errors before the first step included; diagnostics go to stderr.\n"
         "Exit codes:\n"
@@ -130,6 +158,31 @@ void printUsage(std::FILE* stream) {
     return {};
 }
 
+/// `flag`'s byte size into `target`, or an error naming the flag.
+[[nodiscard]] std::expected<void, std::string> parseSize(const ParsedArguments& parsed,
+                                                         const std::string_view flag,
+                                                         std::optional<std::size_t>& target) {
+    if (const auto size = parsed.value(flag)) {
+        target = parseByteSizeArgument(*size);
+        if (!target) {
+            return std::unexpected(std::format(
+                "{} must be a byte count or a size in KiB or MiB such as 16KiB, got '{}'",
+                flag,
+                *size));
+        }
+    }
+    return {};
+}
+
+[[nodiscard]] std::expected<void, std::string> parseSizes(const ParsedArguments& parsed,
+                                                          RunArgs& out) {
+    if (auto failure = parseSize(parsed, "--failure-body-size", out.failureExcerptBytes);
+        !failure) {
+        return failure;
+    }
+    return parseSize(parsed, "--response-body-size", out.responseBodyBytes);
+}
+
 [[nodiscard]] std::expected<RunArgs, std::string> toRunArgs(const ParsedArguments& parsed) {
     if (parsed.positionals.empty()) {
         return std::unexpected(std::string{"missing <operation>"});
@@ -156,17 +209,19 @@ void printUsage(std::FILE* stream) {
     if (const auto output = parsed.value("--output")) {
         out.outputPath = pathFromUtf8(*output);
     }
-    if (const auto size = parsed.value("--failure-body-size")) {
-        out.failureExcerptBytes = parseByteSizeArgument(*size);
-        if (!out.failureExcerptBytes) {
-            return std::unexpected(std::format(
-                "--failure-body-size must be a byte count or a size in KiB or MiB such as "
-                "16KiB, got '{}'",
-                *size));
-        }
+    if (auto sizes = parseSizes(parsed, out); !sizes) {
+        return std::unexpected(sizes.error());
     }
     // Machine-readable formats imply --quiet: stdout carries a single document.
     out.quiet = parsed.has("--quiet") || out.format != Format::Text;
+    out.nonInteractive = parsed.has("--non-interactive");
+    const auto agent =
+        parsed.value("--agent").value_or(qEnvironmentVariable(kAgentVariable).toStdString());
+    auto initiator = initiatorFor(agent);
+    if (!initiator) {
+        return std::unexpected(std::format("--agent: {}", initiator.error()));
+    }
+    out.initiator = std::move(*initiator);
     return out;
 }
 
@@ -306,6 +361,17 @@ struct Report {
     if (cfg.failureExcerptBytes) {
         options.failureExcerptBytes = *cfg.failureExcerptBytes;
     }
+    // Every CLI format can reach an agent: agent masking always, secrets from
+    // REQLOOM_SECRET_<NAME> before the keychain. Only the JSON document has a field for the
+    // response; the engine masks it before returning.
+    options.agentOutput = true;
+    options.secretsFromEnvironment = true;
+    // Every format records the masked rows for `reqloom show`, with more of each body than the
+    // JSON document prints (`withResponseLimit` cuts that copy).
+    options.recordResponses = true;
+    options.responseBodyBytes =
+        std::max(cfg.responseBodyBytes.value_or(ce::kDefaultResponseBodyBytes), kRecordedBodyBytes);
+    options.initiator = cfg.initiator;
     return options;
 }
 
@@ -313,7 +379,8 @@ struct Report {
                                     const Report& report,
                                     TextRenderer& text,
                                     const std::ostringstream& summary,
-                                    const ce::RunResult& result) {
+                                    const ce::RunResult& result,
+                                    bool recorded) {
     const ce::OperationId target{cfg.targetOp};
     std::ostringstream doc;
     switch (cfg.format) {
@@ -321,7 +388,12 @@ struct Report {
             text.render(target, report.environment, result);
             return summary.str();
         case Format::Json:
-            JsonRenderer{doc}.render(target, report.environment, result);
+            JsonRenderer{doc}.render(
+                target,
+                report.environment,
+                withResponseLimit(result,
+                                  cfg.responseBodyBytes.value_or(ce::kDefaultResponseBodyBytes)),
+                recorded);
             break;
         case Format::JUnit:
             JUnitRenderer{doc}.render(target, report.environment, result);
@@ -337,7 +409,39 @@ struct Report {
         text.printProjectPreamble(project.name, project.actors.size(), project.resources.size());
     }
 
+    // Host approval (FR-15.9). Asking needs a terminal and the user setting that lets the CLI
+    // approve; `REQLOOM_APPROVED_HOSTS` obeys the same setting, so turning CLI approval off leaves
+    // the desktop app as the only way to approve.
+    const auto approvals = ce::makeFileHostApprovalStore();
+    const bool cliMayApprove = approvals->cliApprovalAllowed().value_or(false);
+    TerminalHostApprover approver{
+        !cfg.nonInteractive && terminalAttached(), cliMayApprove, stdin, stderr};
+    auto options = runOptions(cfg);
+    options.hostApprover = &approver;
+    if (cliMayApprove) {
+        options.approvedHostsForRun = cfg.approvedHosts;
+    } else if (!cfg.approvedHosts.empty()) {
+        std::println(stderr,
+                     "warning: {} is ignored: approving hosts from the command line is turned "
+                     "off on this machine",
+                     kApprovedHostsVariable);
+    }
+
     ce::ExecutionEngine engine(ce::makeDefaultDependencies());
+    // Record the run where the desktop app keeps this project's history. Failing to is a warning:
+    // the run and its report are unaffected.
+    const bool historyOpen = [&] {
+        const auto dbPath = ce::defaultHistoryDatabasePath(project.rootDir);
+        const auto opened =
+            dbPath ? engine.openHistory(*dbPath)
+                   : std::expected<void, ce::ReqloomError>{std::unexpect, dbPath.error()};
+        if (!opened) {
+            std::println(stderr,
+                         "warning: this run is not recorded in the run history: {}",
+                         opened.error().detail);
+        }
+        return opened.has_value();
+    }();
     RunInterrupt interrupt{[&engine](ce::RunId id) {
         engine.cancel(id);
     }};
@@ -352,16 +456,32 @@ struct Report {
     });
 
     ce::RunContext ctx;
-    const auto result = engine.run(project, ce::OperationId{cfg.targetOp}, ctx, runOptions(cfg));
-    const int code = result ? report.deliver(renderRun(cfg, report, text, summary, *result),
-                                             result->succeeded() ? kExitSuccess : kExitFailed)
-                            : report.failWith(kExitFailed, result.error(), "Engine error");
+    const auto result = engine.run(project, ce::OperationId{cfg.targetOp}, ctx, options);
+    bool recorded = false;
+    if (result && historyOpen) {
+        recorded = result->recorded;
+        if (recorded && cfg.format == Format::Text && !cfg.quiet) {
+            std::println(stderr,
+                         "Recorded as run {}; `reqloom show {} <step>` prints a step.",
+                         result->runId.value,
+                         result->runId.value);
+        }
+    }
+    const int code = result
+                         ? report.deliver(renderRun(cfg, report, text, summary, *result, recorded),
+                                          result->succeeded() ? kExitSuccess : kExitFailed)
+                         : report.failWith(kExitFailed, result.error(), "Engine error");
     // A signal's code wins over the run's outcome, but not over a report that was not written.
     const int signalCode = interrupt.exitCode();
     return code == kExitSystem || signalCode == 0 ? code : signalCode;
 }
 
-[[nodiscard]] int execute(const RunArgs& cfg, Report& report) {
+[[nodiscard]] int execute(RunArgs cfg, Report& report) {
+    auto approved = hostsApprovedByEnvironment();
+    if (!approved) {
+        return report.fail(kExitUsage, kCodeUsage, approved.error(), "Error: " + approved.error());
+    }
+    cfg.approvedHosts = std::move(*approved);
     auto project = loadProject(cfg, report);
     if (!project) {
         return project.error();

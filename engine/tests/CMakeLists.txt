@@ -48,6 +48,8 @@ add_executable(reqloom-engine-unit-tests
     unit/SqliteHistoryStoreTest.cpp
     unit/SqliteHistoryStoreConcurrencyTest.cpp
     unit/SchemaValidationTest.cpp
+    unit/SchemaErrorPositionTest.cpp
+    unit/ProjectInsightTest.cpp
     unit/SchemaStrictnessTest.cpp
     unit/SchemaWriterSafetyTest.cpp
     unit/SecretEnvTagTest.cpp
@@ -56,6 +58,7 @@ add_executable(reqloom-engine-unit-tests
     unit/ProjectTrustStoreTest.cpp
     unit/ProjectIdInsertTest.cpp
     unit/KeychainSecretStoreTest.cpp
+    unit/HostApprovalStoreTest.cpp
 )
 target_include_directories(reqloom-engine-unit-tests
     PRIVATE
@@ -100,10 +103,17 @@ add_executable(reqloom-engine-integration-tests
     integration/CookieJarTest.cpp
     integration/TransportConfigTest.cpp
     integration/SecretLoadingTest.cpp
+    integration/SecretEnvResolutionTest.cpp
+    integration/StepResponseTest.cpp
+    integration/AgentMaskingTest.cpp
+    integration/RunRecordingTest.cpp
+    integration/DesktopRequestEvidenceTest.cpp
     integration/JsonBodyEscapingTest.cpp
     integration/ValueRedactionTest.cpp
     integration/EngineStateTest.cpp
     integration/AuthSessionTest.cpp
+    integration/RedirectHopTest.cpp
+    integration/HostApprovalTest.cpp
 )
 target_link_libraries(reqloom-engine-integration-tests
     PRIVATE

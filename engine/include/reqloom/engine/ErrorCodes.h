@@ -48,6 +48,11 @@ enum class ErrorCode : std::uint8_t {
     /// missing key just leaves the reference unresolved).
     SecretAccessFailed,
 
+    /// A credential, secret or session cookie was not sent because the request's host is not
+    /// approved for this project (FR-15.9), or is outside the actor's `allowed_hosts`. Raised
+    /// before the request (or the redirect hop) is sent. Not retryable.
+    HostNotApproved,
+
     // Hooks
     HookFailure,
     HookTimeout,
@@ -118,6 +123,18 @@ struct ReqloomError {
     ErrorCode code{ErrorCode::SchemaInvalid};
     ErrorClass cls{ErrorClass::Schema};
     std::string detail;
+
+    // Where a schema error is, and what would fix it (PRD FR-15.5), for `reqloom lint`. Set by the
+    // parser and the load-time validation when known; `detail` already reads on its own.
+
+    /// The schema file as the parser opened it; empty when the error is not tied to a file.
+    std::string file{};
+    int line{0};    ///< 1-based; 0 when unknown.
+    int column{0};  ///< 1-based; 0 when unknown.
+    /// The offending reference or name as written, e.g. `{{order.order_id}}` or `admin`.
+    std::string reference{};
+    /// One sentence saying what would satisfy the check; empty when `detail` already says it.
+    std::string fix{};
 };
 
 }  // namespace reqloom::engine

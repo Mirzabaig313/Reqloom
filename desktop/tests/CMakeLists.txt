@@ -111,11 +111,15 @@ add_executable(reqloom-desktop-secret-tests
     unit/AuthStepListModelTest.cpp
     unit/TimelineModelTest.cpp
     unit/ExecutionPreviewTest.cpp
+    unit/HistoryPathTest.cpp
     unit/RunControllerContextTest.cpp
     unit/RunControllerLifecycleTest.cpp
+    unit/HostApprovalBrokerTest.cpp
     unit/RunTabRouterTest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/application/RunController.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/application/RunController.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/application/HostApprovalBroker.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/application/HostApprovalBroker.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/application/ExecutionPreview.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/application/ExecutionPreview.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/views/Formatting.cpp
@@ -134,6 +138,8 @@ add_executable(reqloom-desktop-secret-tests
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/widgets/LatencyStats.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/application/SecretManager.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/application/SecretManager.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/application/SecretReveal.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/application/SecretReveal.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/application/ImportJob.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/application/ImportJob.h
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/application/ProjectModel.cpp

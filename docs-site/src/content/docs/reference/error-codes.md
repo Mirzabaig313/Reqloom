@@ -103,12 +103,17 @@ quotes the response, with secrets masked and up to 4 KiB by default; see
 | --- | --- | --- |
 | `E_SESSION_REFRESH_FAILED` | An actor's login or token refresh failed, or a request couldn't be signed (such as a SigV4 multipart upload to a service other than S3) | For a login, the detail starts `actor '<id>' could not sign in:` and gives the cause; also raised when the server is unreachable during login |
 | `E_SECRET_ACCESS_FAILED` | The OS keychain couldn't be read, the project's `id:` belongs to a different folder on this machine, or a secret couldn't be saved or removed (including in a build with no keychain backend) | Unlock the keychain or grant access; for a folder conflict, see [each project id belongs to one folder](/schema/secrets-and-transport/#each-project-id-belongs-to-one-folder) |
+| `E_HOST_NOT_APPROVED` | A request would have carried a credential, secret, session cookie or local file to a host (`scheme://host:port`) you have not approved for this project, over TLS that is not verified or trusts a project-named CA without your approval, or to a host outside the `allowed_hosts` of an actor whose values it uses (or, without it, other than the `baseUrl` host). Raised before the request or redirect hop is sent; nothing was sent | Approve the host when asked, with `reqloom hosts approve <host>` at a terminal, in the desktop app, or for CI with `REQLOOM_APPROVED_HOSTS`; for an `allowed_hosts` refusal, list the host if it is meant to receive credentials. See [hosts that may receive credentials](/schema/secrets-and-transport/#hosts-that-may-receive-credentials) |
 
-A *missing* keychain entry is **not** `E_SECRET_ACCESS_FAILED` — the variable is
-left unresolved, so an operation fails with `E_VAR_UNRESOLVED` and a login usually
-gets a 401. Only a backend failure or a folder conflict raises this on a run. In
-a build with no keychain backend every secret is missing, and the
-`E_VAR_UNRESOLVED` detail says `no OS keychain is available on this machine`.
+A *missing* secret is **not** `E_SECRET_ACCESS_FAILED`: when neither
+`REQLOOM_SECRET_<NAME>` nor the keychain has it, the step that needs it — a login
+included — fails with `E_VAR_UNRESOLVED` before sending, and the detail names the
+variable to set. Only a backend failure or a folder conflict raises this on a run.
+With no keychain to read (a build without one, or a machine without a keychain
+service) the `E_VAR_UNRESOLVED` detail starts `no secret backend available` and,
+in the CLI, names the `REQLOOM_SECRET_<NAME>` variable to set (the name in upper
+case). See
+[secrets on CI](/schema/secrets-and-transport/#on-ci-and-in-agent-sandboxes-environment-variables).
 
 ## Extraction & assertions
 
@@ -173,6 +178,10 @@ Raised by the `reqloom` command itself, before the engine runs. They appear as
 | `E_CLI_UNKNOWN_OPERATION` | The operation isn't in the project; the message lists the ones that are | `2` |
 | `E_CLI_UNKNOWN_ENVIRONMENT` | `--env` names an environment the project doesn't define | `2` |
 | `E_CLI_INTERNAL` | An unexpected error in the command | `3` |
+| `E_CLI_NO_HISTORY` | `show`: the project has no run history yet, or it cannot be read | `2` (`3` when unreadable) |
+| `E_CLI_UNKNOWN_RUN` | `show`: no run with that id, or a run the desktop app started (not printable from the CLI) | `2` |
+| `E_CLI_UNKNOWN_STEP` | `show`: the run has no such step; the message lists its steps | `2` |
+| `E_CLI_PATH_NOT_FOUND` | `show --path`: the path selects nothing, or the recorded body was cut or is not JSON | `1` |
 
 ## Which are retried
 

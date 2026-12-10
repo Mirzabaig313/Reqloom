@@ -10,10 +10,12 @@
 #include <reqloom/engine/Factories.h>
 #include <reqloom/engine/FormBody.h>
 #include <reqloom/engine/Hook.h>
+#include <reqloom/engine/HostApproval.h>
 #include <reqloom/engine/JsonValues.h>
 #include <reqloom/engine/Operation.h>
 #include <reqloom/engine/Predicate.h>
 #include <reqloom/engine/ProjectIdentity.h>
+#include <reqloom/engine/ProjectInsight.h>
 #include <reqloom/engine/ProjectTrustStore.h>
 #include <reqloom/engine/Resource.h>
 #include <reqloom/engine/RunContext.h>

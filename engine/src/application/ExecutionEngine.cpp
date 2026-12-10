@@ -18,14 +18,18 @@
 #include "HookScope.h"
 #include "JsonExtraction.h"
 
+#include <reqloom/engine/HostApproval.h>
 #include <reqloom/engine/JsonValues.h>
 #include <reqloom/engine/ProjectIdentity.h>
 #include "../domain/SecretRegistry.h"
+#include "HostGate.h"
 #include "MultipartBuilder.h"
 #include "PredicateEvaluator.h"
 #include "PredicateTemplates.h"
 #include "RequestSigners.h"
+#include "SecretEnvironment.h"
 #include "SecretRedaction.h"
+#include "StepEvidence.h"
 
 #include <algorithm>
 #include <atomic>
@@ -280,14 +284,31 @@ struct ExtractionEvidence {
     return "The last " + producer + " response did not contain '" + field + "'.";
 }
 
-[[nodiscard]] std::optional<std::string> keychainUnavailableReason(const std::string_view token) {
+/// Why a `{{secret.X}}`, or an `{{env.K}}` whose value uses a secret, has no value; else nullopt.
+[[nodiscard]] std::optional<std::string> unresolvedSecretReason(const std::string_view token,
+                                                                const ResolveContext& rctx,
+                                                                const SecretSourceState& sources) {
     const auto parts = parseVariableParts(token);
-    if (!parts || parts->rawScope != "secret") {
+    if (!parts) {
         return std::nullopt;
     }
-    return "no OS keychain is available on this machine; {{" + std::string{token} +
-           "}} cannot be read. Use a Reqloom build with keychain support, or pass the value "
-           "through an allowed environment variable ({{$.env.NAME}}) instead.";
+    if (parts->rawScope == "secret") {
+        return missingSecretCause(parts->field, sources);
+    }
+    if (parts->rawScope != "env") {
+        return std::nullopt;
+    }
+    const auto it = rctx.envVars.find(std::string{parts->field});
+    if (it == rctx.envVars.end()) {
+        return std::nullopt;
+    }
+    for (const auto& name : referencedSecretNames({it->second}, {})) {
+        if (!rctx.secrets.contains(name)) {
+            return "{{" + std::string{token} + "}} uses {{secret." + name + "}}, and " +
+                   missingSecretCause(name, sources);
+        }
+    }
+    return std::nullopt;
 }
 
 [[nodiscard]] UnresolvedVariableDiagnostic makeUnresolvedDiagnostic(
@@ -607,6 +628,25 @@ void setQueryParameter(std::string& url, const std::string_view key, const std::
     rewriteQueryParameter(url, encodedKey, encodedValue);
 }
 
+/// `url` with the password of its userinfo (`https://user:pass@host`) replaced by the marker.
+[[nodiscard]] std::string maskUrlPassword(const std::string_view url) {
+    std::string out{url};
+    const auto scheme = out.find("://");
+    if (scheme == std::string::npos) {
+        return out;
+    }
+    const auto authorityEnd = out.find_first_of("/?#", scheme + 3);
+    const auto at = out.rfind('@', authorityEnd == std::string::npos ? out.size() : authorityEnd);
+    if (at == std::string::npos || at < scheme + 3) {
+        return out;
+    }
+    const auto colon = out.find(':', scheme + 3);
+    if (colon != std::string::npos && colon < at) {
+        out.replace(colon + 1, at - colon - 1, kRedactedValueMarker);
+    }
+    return out;
+}
+
 [[nodiscard]] std::string sanitizeEventUrl(const std::string_view url) {
     const std::string redacted = urlEncode(kRedactedValueMarker);
     const auto fragmentStart = url.find('#');
@@ -729,6 +769,9 @@ void registerResolveSecrets(const ResolveContext& rctx, SecretRegistry& registry
     }
 }
 
+/// Items of one list extraction kept for agent-facing output.
+constexpr std::size_t kExtractedListItems = 20;
+
 /// Last field name of an extraction source (`$.data.access_token` → `access_token`).
 [[nodiscard]] std::string_view sourceFieldName(std::string_view path) {
     while (!path.empty() && (path.back() == ']' || path.back() == '\'' || path.back() == '"')) {
@@ -765,22 +808,99 @@ struct ExecutionEngine::Impl {
     // Runs are serialized per engine (concurrent run() is unsupported), so a plain member is safe.
     bool captureResponseBodies{false};
     std::size_t failureExcerptBytes{kDefaultFailureExcerptBytes};
-    // True for a run whose secret store has no backend on this machine.
-    bool secretStoreUnavailable{false};
+    // Keep each row's response body and extracted values for agent-facing output.
+    bool recordResponses{false};
+    std::size_t responseBodyBytes{kDefaultResponseBodyBytes};
+    // The run prints to an agent (`RunOptions::agentOutput`): extra masking on. Off, the desktop
+    // gets exactly the masking it always had.
+    bool agentOutput{false};
+    // Raw body bytes kept on rows so far this run (`kMaxRetainedBodyBytesPerRun`).
+    std::size_t retainedBodyBytes{0};
+    // `<resource>.<field>` references the project sends as credentials (`credentialReferences`).
+    std::set<std::string> credentialRefs;
+    // Where this run's secrets came from, to explain one that has no value.
+    SecretSourceState secretSources{};
 
     // Secret values of the run in progress; set for the duration of run(), and emit() redacts
     // every event against it.
     const SecretRegistry* activeSecrets{nullptr};
+
+    // The run's declared secret values only: all a desktop run masks in request URLs and headers.
+    // Each `{{secret.NAME}}` (also through `!secret` environment values) is replaced by
+    // `<secret:NAME>`, longest value first, so the app can offer the stored value on request;
+    // allowed `$.env` values, which have no stored value to show, by the plain marker.
+    std::vector<std::pair<std::string, std::unique_ptr<SecretRegistry>>> namedSecrets;
+    std::unique_ptr<SecretRegistry> declaredSecrets;
+
+    [[nodiscard]] std::string maskDeclared(std::string text) const {
+        for (const auto& [name, registry] : namedSecrets) {
+            text = registry->redact(text, "<secret:" + name + ">");
+        }
+        return declaredSecrets != nullptr ? declaredSecrets->redact(text) : text;
+    }
+
+    /// The run's host approval check (FR-15.9); every request goes through it. Set for the
+    /// duration of `run()`.
+    HostGate* gate{nullptr};
+
+    [[nodiscard]] static const Actor* actorFor(const Project& project, const ActorId& id) {
+        if (id.value.empty()) {
+            return nullptr;
+        }
+        const auto it = project.actors.find(id);
+        return it == project.actors.end() ? nullptr : &it->second;
+    }
+
+    /// `<resource>.<field>` references the project sends as credentials; set per run.
+    std::set<std::string> gateCredentialRefs;
+
+    /// Send `req` for `op` once the host check admits it. Whether it carries a credential is
+    /// decided from what `op` refers to as well as from its bytes: run as `runAs`, or referring
+    /// to secrets, `$.env`, inline auth, an actor's values or a credential extraction (each such
+    /// actor's limits apply), it always does.
+    [[nodiscard]] std::expected<HttpResponse, ReqloomError> guardedSend(const HttpRequest& req,
+                                                                        const Project& project,
+                                                                        const Operation& op,
+                                                                        const ResolveContext& rctx,
+                                                                        const Actor* runAs) {
+        SendPurpose purpose{};
+        if (runAs != nullptr) {
+            purpose.actors.push_back(runAs);
+            purpose.carriesCredential = true;
+        }
+        const auto use = operationCredentialUse(op, project, rctx.envVars, gateCredentialRefs);
+        for (const auto& id : use.actors) {
+            const Actor* actor = actorFor(project, ActorId{id});
+            if (actor != nullptr &&
+                std::ranges::find(purpose.actors, actor) == purpose.actors.end()) {
+                purpose.actors.push_back(actor);
+            }
+        }
+        if (!use.reason.empty()) {
+            if (!purpose.carriesCredential) {
+                purpose.reason = use.reason;
+            }
+            purpose.carriesCredential = true;
+        }
+        GatedHttpClient client{*deps.http, gate, std::move(purpose)};
+        return client.send(req);
+    }
 
     explicit Impl(Dependencies d) : deps(std::move(d)) {}
 
     /// Ids come from the open history store, unique across processes. Without a store a
     /// process-local counter suffices: the store refuses a RunStarted whose id belongs to a
     /// stored run.
+    // Whether the current run's id came from the history store. A fallback id can belong to a
+    // stored run, so nothing is recorded for the run under it.
+    bool runIdReserved{false};
+
     [[nodiscard]] RunId allocateRunId() {
+        runIdReserved = false;
         if (deps.history) {
             try {
                 if (auto allocated = deps.history->allocateRunId(); allocated) {
+                    runIdReserved = true;
                     return *allocated;
                 }
                 // NOLINTNEXTLINE(bugprone-empty-catch)
@@ -818,6 +938,63 @@ struct ExecutionEngine::Impl {
         }
     }
 
+    // A secret-looking extraction, or one the project sends as a credential somewhere.
+    // Desktop: as before, by name. Agent: also by credential-like names and by where the project
+    // sends the value (`credentialRefs`).
+    [[nodiscard]] bool isCredentialExtraction(const Operation& op, const Extraction& ext) const {
+        if (!agentOutput) {
+            return isSecretExtraction(ext);
+        }
+        return isSecretExtraction(ext) || isAgentSensitiveName(ext.variableName) ||
+               isAgentSensitiveName(sourceFieldName(ext.sourcePath)) ||
+               credentialRefs.contains(op.resource.value + "." + ext.variableName);
+    }
+
+    // With `recordResponses`, one extracted value for agent-facing output; a credential
+    // extraction is only ever the marker.
+    void keepExtracted(StepResult& row,
+                       const Operation& op,
+                       const Extraction& ext,
+                       std::string name,
+                       const std::string& value) const {
+        if (recordResponses) {
+            row.extracted.push_back(ExtractedValue{
+                std::move(name),
+                isCredentialExtraction(op, ext) ? std::string{kRedactedHeaderValue} : value,
+                false});
+        }
+    }
+
+    // The row's status, and with `recordResponses` its body, from the latest response.
+    void keepResponse(StepResult& row, const HttpResponse& response, const RunContext& ctx) {
+        row.httpStatus = response.status;
+        if (agentOutput) {
+            // A session cookie is a credential even if the run never sends it back.
+            registerSetCookies(response.headers, ctx.secretRegistry());
+        }
+        if (recordResponses) {
+            const bool budgetLeft = retainedBodyBytes < kMaxRetainedBodyBytesPerRun;
+            keepResponseBody(row, response.body, budgetLeft ? responseBodyBytes : 0);
+            retainedBodyBytes += row.response->body.size();
+        }
+    }
+
+    // With `recordResponses`, what the row's own request sent (the latest attempt wins).
+    void keepSent(StepResult& row, const HttpRequest& req) {
+        if (recordResponses) {
+            const bool budgetLeft = retainedBodyBytes < kMaxRetainedBodyBytesPerRun;
+            retainedBodyBytes += keepRequest(row, req, budgetLeft ? responseBodyBytes : 0);
+        }
+    }
+
+    // A request the host check refused never left: say so on the kept request.
+    static void markRefused(StepResult& row,
+                            const std::expected<HttpResponse, ReqloomError>& sent) {
+        if (row.request && !sent && sent.error().code == ErrorCode::HostNotApproved) {
+            row.request->sent = false;
+        }
+    }
+
     /// Opt-in body payload for a `ResponseReceived` event: nullopt unless the run opted in, capped
     /// at `kMaxCapturedBodyBytes` UTF-8-safely.
     [[nodiscard]] std::optional<std::string> capturedBody(const std::string& body) const {
@@ -832,14 +1009,41 @@ struct ExecutionEngine::Impl {
 
     void emit(const RunEvent& event) {
         RunEvent safeEvent{event};
-        if (auto* prepared = std::get_if<RequestPrepared>(&safeEvent); prepared != nullptr) {
-            // A prepared URL is display evidence, not replayable: any part may be sourced from
-            // secrets, so all is opaque.
-            prepared->url = sanitizeEventUrl(prepared->url);
-        }
-        // Value redaction of every registered secret in any string field; name-based masking at
-        // emit sites is a second layer.
-        if (activeSecrets != nullptr) {
+        auto* prepared = std::get_if<RequestPrepared>(&safeEvent);
+        auto* received = std::get_if<ResponseReceived>(&safeEvent);
+        if (agentOutput) {
+            // Agent-facing: header values masked by name, the prepared URL opaque (any part may
+            // be sourced from secrets), then every registered secret value below.
+            if (prepared != nullptr) {
+                prepared->url = sanitizeEventUrl(prepared->url);
+                prepared->maskedHeaders = maskHeaders(prepared->maskedHeaders);
+            }
+            if (received != nullptr) {
+                received->headers = maskHeaders(received->headers);
+            }
+            if (activeSecrets != nullptr) {
+                redactEvent(safeEvent, *activeSecrets);
+            }
+        } else if (prepared != nullptr || received != nullptr) {
+            // Desktop (owner decision 2026-11-19): the person sees what was sent and received.
+            // The URL and header values stay real, session tokens and cookies included; only
+            // declared secret values, and a URL's userinfo password, are masked.
+            if (prepared != nullptr) {
+                prepared->url = maskUrlPassword(prepared->url);
+            }
+            if (prepared != nullptr) {
+                prepared->url = maskDeclared(std::move(prepared->url));
+                for (auto& value : prepared->maskedHeaders | std::views::values) {
+                    value = maskDeclared(std::move(value));
+                }
+            }
+            if (received != nullptr) {
+                for (auto& value : received->headers | std::views::values) {
+                    value = maskDeclared(std::move(value));
+                }
+            }
+        } else if (activeSecrets != nullptr) {
+            // Every other event: value redaction of every registered secret, as before.
             redactEvent(safeEvent, *activeSecrets);
         }
         // Persist before fanning out so the event survives a crashing subscriber. Best-effort: a
@@ -904,6 +1108,24 @@ struct ExecutionEngine::Impl {
         }
     }
 
+    // A sign-in must not go out with a secret missing: that reads as a 401 from the API, not as
+    // the missing secret it is (FR-11.6).
+    [[nodiscard]] std::optional<ReqloomError> missingSignInSecret(
+        const Actor& actor, const ResolveContext& rctx) const {
+        for (const auto& name :
+             referencedSecretNames(actorReferenceTemplates(actor), rctx.envVars)) {
+            if (!rctx.secrets.contains(name)) {
+                return ReqloomError{ErrorCode::VarUnresolved,
+                                    ErrorClass::Resolution,
+                                    "actor '" + actor.id.value +
+                                        "' could not sign in: Variable: {{secret." + name +
+                                        "}}\nLocation: sign-in of actor '" + actor.id.value +
+                                        "'\nCause: " + missingSecretCause(name, secretSources)};
+            }
+        }
+        return std::nullopt;
+    }
+
     // Authenticate an actor if its session is not live; nullopt on success, else why sign-in
     // failed.
     std::optional<ReqloomError> ensureSession(const Actor& actor,
@@ -917,6 +1139,13 @@ struct ExecutionEngine::Impl {
         };
 
         const auto* existing = ctx.session(actor.id);
+        const bool live = existing != nullptr && existing->state == ActorSession::State::Live &&
+                          std::chrono::steady_clock::now() < existing->expiresAt;
+        if (!live) {
+            if (auto missing = missingSignInSecret(actor, rctx)) {
+                return missing;
+            }
+        }
         if ((existing != nullptr) && existing->state == ActorSession::State::Live) {
             const auto now = std::chrono::steady_clock::now();
             if (now < existing->expiresAt) {
@@ -924,7 +1153,8 @@ struct ExecutionEngine::Impl {
             }
 
             if (actor.refresh) {
-                AuthDependencies const refreshDeps{deps.http.get(),
+                GatedHttpClient refreshHttp{*deps.http, gate, SendPurpose{{&actor}, true, {}}};
+                AuthDependencies const refreshDeps{&refreshHttp,
                                                    &varResolver,
                                                    sink,
                                                    runId,
@@ -932,7 +1162,8 @@ struct ExecutionEngine::Impl {
                                                    captureResponseBodies,
                                                    failureExcerptBytes,
                                                    ExchangeKind::SessionRefresh,
-                                                   cancelCheck(runId)};
+                                                   cancelCheck(runId),
+                                                   agentOutput};
                 auto refreshed = runRefresh(actor, ctx, rctx, refreshDeps);
                 if (refreshed) {
                     ActorSession updated = *existing;
@@ -953,7 +1184,8 @@ struct ExecutionEngine::Impl {
             }
         }
 
-        AuthDependencies authDeps{deps.http.get(),
+        GatedHttpClient signInHttp{*deps.http, gate, SendPurpose{{&actor}, true, {}}};
+        AuthDependencies authDeps{&signInHttp,
                                   &varResolver,
                                   sink,
                                   runId,
@@ -961,7 +1193,8 @@ struct ExecutionEngine::Impl {
                                   captureResponseBodies,
                                   failureExcerptBytes,
                                   ExchangeKind::SignIn,
-                                  cancelCheck(runId)};
+                                  cancelCheck(runId),
+                                  agentOutput};
         auto authenticator = selectAuthenticator(actor, std::move(authDeps));
         if (!authenticator) {
             return ReqloomError{ErrorCode::SessionRefreshFailed,
@@ -1193,17 +1426,20 @@ struct ExecutionEngine::Impl {
                                  "poll_until: inline auth signing failed (" + *why + ")"});
             }
 
+            if (agentOutput) {
+                registerSentCredentials(req, ctx.secretRegistry());
+            }
             emit(RequestPrepared{runId,
                                  stepIndex,
                                  req.method,
                                  req.url,
-                                 headersToVector(maskHeaders(req.headers)),
+                                 headersToVector(req.headers),
                                  requestBodySize(req),
                                  std::chrono::system_clock::now(),
                                  ExchangeKind::PollAttempt});
 
             req.cancel = cancelCheck(runId);
-            auto resp = deps.http->send(req);
+            auto resp = guardedSend(req, project, op, rctx, pollActor);
             if (!resp) {
                 return std::unexpected(resp.error());
             }
@@ -1212,7 +1448,7 @@ struct ExecutionEngine::Impl {
             emit(ResponseReceived{runId,
                                   stepIndex,
                                   lastResponse.status,
-                                  maskHeaders(lastResponse.headers),
+                                  lastResponse.headers,
                                   lastResponse.body.size(),
                                   lastResponse.elapsed,
                                   std::chrono::system_clock::now(),
@@ -1240,6 +1476,8 @@ struct ExecutionEngine::Impl {
             attemptRow.op = op.id;
             attemptRow.pollAttempt = attempt + 1;
             attemptRow.attempts = 1;
+            keepResponse(attemptRow, lastResponse, ctx);
+            keepSent(attemptRow, req);
             if (failMatched) {
                 attemptRow.status = StepResult::Status::Failed;
                 attemptRow.error = ErrorCode::PollFailPredicate;
@@ -1255,7 +1493,7 @@ struct ExecutionEngine::Impl {
                 attemptRow.detail =
                     "in_progress (HTTP " + std::to_string(lastResponse.status) + ")";
             }
-            ctx.record(attemptRow);
+            ctx.record(withoutEvidence(attemptRow));
             attemptRows.push_back(std::move(attemptRow));
 
             if (failMatched) {
@@ -1572,7 +1810,8 @@ struct ExecutionEngine::Impl {
         auto sink = [this](const RunEvent& ev) {
             this->emit(ev);
         };
-        AuthDependencies authDeps{deps.http.get(),
+        GatedHttpClient tokenHttp{*deps.http, gate, SendPurpose{{}, true, {}}};
+        AuthDependencies authDeps{&tokenHttp,
                                   &varResolver,
                                   sink,
                                   runId,
@@ -1580,7 +1819,8 @@ struct ExecutionEngine::Impl {
                                   captureResponseBodies,
                                   failureExcerptBytes,
                                   ExchangeKind::InlineAuthToken,
-                                  cancelCheck(runId)};
+                                  cancelCheck(runId),
+                                  agentOutput};
         auto authenticator = selectAuthenticator(actor, std::move(authDeps));
         if (!authenticator) {
             return ReqloomError{ErrorCode::SessionRefreshFailed,
@@ -1648,8 +1888,8 @@ struct ExecutionEngine::Impl {
             if (!reason) {
                 reason = unsetFieldReason(ctx, safeVariable);
             }
-            if (!reason && secretStoreUnavailable) {
-                reason = keychainUnavailableReason(safeVariable);
+            if (!reason) {
+                reason = unresolvedSecretReason(safeVariable, rctx, secretSources);
             }
             return std::string{"Variable: {{"} + std::string{safeVariable} +
                    "}}\nLocation: " + std::string{location} + "\nCause: " +
@@ -1941,7 +2181,12 @@ struct ExecutionEngine::Impl {
                 return result;
             }
             if (auto authError = ensureSession(actorIt->second, ctx, rctx, runId, stepIndex)) {
-                failPreparation(ErrorCode::SessionRefreshFailed, std::move(authError->detail));
+                // A missing secret keeps its own code; every other sign-in failure is an auth one.
+                failPreparation(authError->code == ErrorCode::VarUnresolved ||
+                                        authError->code == ErrorCode::HostNotApproved
+                                    ? authError->code
+                                    : ErrorCode::SessionRefreshFailed,
+                                std::move(authError->detail));
                 return result;
             }
         }
@@ -2010,23 +2255,29 @@ struct ExecutionEngine::Impl {
                 return result;
             }
 
+            if (agentOutput) {
+                registerSentCredentials(req, ctx.secretRegistry());
+            }
+            keepSent(result, req);
             emit(RequestPrepared{runId,
                                  stepIndex,
                                  req.method,
                                  req.url,
-                                 headersToVector(maskHeaders(req.headers)),
+                                 headersToVector(req.headers),
                                  requestBodySize(req),
                                  std::chrono::system_clock::now(),
                                  ExchangeKind::Operation});
 
             req.cancel = cancelCheck(runId);
-            auto resp = deps.http->send(req);
+            auto resp = guardedSend(req, project, op, rctx, actorFor(project, op.actor));
+            markRefused(result, resp);
             if (resp) {
                 httpResp = std::move(*resp);
+                keepResponse(result, *httpResp, ctx);
                 emit(ResponseReceived{runId,
                                       stepIndex,
                                       httpResp->status,
-                                      maskHeaders(httpResp->headers),
+                                      httpResp->headers,
                                       httpResp->body.size(),
                                       httpResp->elapsed,
                                       std::chrono::system_clock::now(),
@@ -2060,6 +2311,7 @@ struct ExecutionEngine::Impl {
             if (!isRetryable(lastError.code) || !safeToResend || attempt + 1 >= maxAttempts) {
                 result.status = StepResult::Status::Failed;
                 result.error = lastError.code;
+                result.detail = lastError.detail;
                 result.attempts = attemptCount;
                 return result;
             }
@@ -2091,7 +2343,14 @@ struct ExecutionEngine::Impl {
                     return cancelledStep();
                 }
                 ctx.invalidateSession(op.actor);
-                if (!ensureSession(actorIt->second, ctx, rctx, runId, stepIndex)) {
+                auto reauthError = ensureSession(actorIt->second, ctx, rctx, runId, stepIndex);
+                if (reauthError && reauthError->code == ErrorCode::HostNotApproved) {
+                    result.status = StepResult::Status::Failed;
+                    result.error = ErrorCode::HostNotApproved;
+                    result.detail = std::move(reauthError->detail);
+                    return result;
+                }
+                if (!reauthError) {
                     if (isCancelled(runId)) {
                         return cancelledStep();
                     }
@@ -2132,25 +2391,32 @@ struct ExecutionEngine::Impl {
                         return result;
                     }
 
+                    if (agentOutput) {
+                        registerSentCredentials(req, ctx.secretRegistry());
+                    }
+                    keepSent(result, req);
                     emit(RequestPrepared{runId,
                                          stepIndex,
                                          req.method,
                                          req.url,
-                                         headersToVector(maskHeaders(req.headers)),
+                                         headersToVector(req.headers),
                                          requestBodySize(req),
                                          std::chrono::system_clock::now(),
                                          ExchangeKind::Operation});
 
                     req.cancel = cancelCheck(runId);
-                    auto retryResp = deps.http->send(req);
+                    auto retryResp =
+                        guardedSend(req, project, op, rctx, actorFor(project, op.actor));
+                    markRefused(result, retryResp);
                     ++attemptCount;
                     result.attempts = attemptCount;
                     if (retryResp) {
                         httpResp = std::move(*retryResp);
+                        keepResponse(result, *httpResp, ctx);
                         emit(ResponseReceived{runId,
                                               stepIndex,
                                               httpResp->status,
-                                              maskHeaders(httpResp->headers),
+                                              httpResp->headers,
                                               httpResp->body.size(),
                                               httpResp->elapsed,
                                               std::chrono::system_clock::now(),
@@ -2191,11 +2457,12 @@ struct ExecutionEngine::Impl {
             result.detail =
                 "HTTP " + std::to_string(httpResp->status) + " (expected " + expected + ")";
             const auto& show = op.failureMessageShow.value_or(project.failureMessageShow);
+            const auto profile = agentOutput ? MaskProfile::Agent : MaskProfile::Display;
             auto excerpt = selectedBodyExcerpt(
-                httpResp->body, show, &ctx.secretRegistry(), failureExcerptBytes);
+                httpResp->body, show, &ctx.secretRegistry(), failureExcerptBytes, profile);
             if (!excerpt) {
-                excerpt =
-                    safeBodyExcerpt(httpResp->body, &ctx.secretRegistry(), failureExcerptBytes);
+                excerpt = safeBodyExcerpt(
+                    httpResp->body, &ctx.secretRegistry(), failureExcerptBytes, profile);
             }
             if (excerpt) {
                 result.detail += " — " + *excerpt;
@@ -2286,8 +2553,11 @@ struct ExecutionEngine::Impl {
                 // them.
                 for (const auto& ext : scalarExts) {
                     const auto found = detailed->values.find(ext.variableName);
-                    if (found != detailed->values.end() && isSecretExtraction(ext)) {
+                    if (found != detailed->values.end() && isCredentialExtraction(op, ext)) {
                         ctx.secretRegistry().add(found->second);
+                    }
+                    if (found != detailed->values.end()) {
+                        keepExtracted(result, op, ext, ext.variableName, found->second);
                     }
                 }
 
@@ -2384,10 +2654,17 @@ struct ExecutionEngine::Impl {
                 std::optional<std::string> emptyList;
                 for (const auto& ext : listExts) {
                     auto values = extractValues(httpResp->body, ext.sourcePath);
-                    if (isSecretExtraction(ext)) {
+                    if (isCredentialExtraction(op, ext)) {
                         for (const auto& value : values) {
                             ctx.secretRegistry().add(value);
                         }
+                    }
+                    for (std::size_t k = 0; k < std::min(values.size(), kExtractedListItems); ++k) {
+                        keepExtracted(result,
+                                      op,
+                                      ext,
+                                      ext.variableName + "[" + std::to_string(k) + "]",
+                                      values[k]);
                     }
                     count = std::max(count, values.size());
                     if (values.empty() && !emptyList) {
@@ -2548,9 +2825,21 @@ std::expected<RunResult, ReqloomError> ExecutionEngine::run(const Project& proje
     impl_->cancelledRunId.store(0, std::memory_order_release);
     impl_->producedThisRun.clear();
     impl_->captureResponseBodies = options.captureResponseBodies;
+    impl_->recordResponses = options.recordResponses;
+    // Responses on StepResult are agent-facing, so recording them turns agent masking on.
+    impl_->agentOutput = options.agentOutput || options.recordResponses;
+    impl_->retainedBodyBytes = 0;
+    impl_->responseBodyBytes = std::min(options.responseBodyBytes, kMaxFailureExcerptBytes);
+    impl_->credentialRefs =
+        impl_->agentOutput ? credentialReferences(project) : std::set<std::string>{};
+    if (impl_->agentOutput) {
+        ctx.secretRegistry().enableJsonEscapedSpellings();
+    }
     impl_->failureExcerptBytes = std::min(options.failureExcerptBytes, kMaxFailureExcerptBytes);
     const auto runStart = std::chrono::steady_clock::now();
     impl_->activeSecrets = &ctx.secretRegistry();
+    impl_->declaredSecrets = std::make_unique<SecretRegistry>();
+    impl_->namedSecrets.clear();
     struct ActiveSecretsReset {
         const SecretRegistry*& slot;
         ~ActiveSecretsReset() { slot = nullptr; }
@@ -2589,7 +2878,8 @@ std::expected<RunResult, ReqloomError> ExecutionEngine::run(const Project& proje
     // SecretAccessFailed. Skipped on dry runs: a preview must not trigger a keychain prompt. The
     // run id is announced first: a keychain prompt can block, and cancel() needs a target.
     const auto runId = impl_->allocateRunId();
-    impl_->emit(RunStarted{runId, target, chain.size(), envName, std::chrono::system_clock::now()});
+    impl_->emit(RunStarted{
+        runId, target, chain.size(), envName, std::chrono::system_clock::now(), options.initiator});
     const auto emitRunEnded = [&](const RunOutcome outcome) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - runStart);
@@ -2599,18 +2889,45 @@ std::expected<RunResult, ReqloomError> ExecutionEngine::run(const Project& proje
         emitRunEnded(RunOutcome::Failed);
         return std::unexpected(std::move(error));
     };
-    impl_->secretStoreUnavailable =
-        impl_->deps.secrets && !options.dryRun && !impl_->deps.secrets->available();
-    if (impl_->deps.secrets && !options.dryRun) {
+    // `REQLOOM_SECRET_<NAME>` first (FR-11.5): a hit needs no keychain, project id or trust
+    // check. Only the names left go to the keychain, and only when it exists.
+    impl_->secretSources = SecretSourceState{};
+    impl_->secretSources.environmentEnabled = options.secretsFromEnvironment;
+    if (!options.dryRun) {
         auto secretNames = DependencyResolver::collectSecretReferences(project);
         appendHookScriptSecrets(project, chain, secretNames);
+        if (options.secretsFromEnvironment) {
+            // `api_key` and `API_KEY` would silently get one value: refuse instead.
+            if (auto shared = sharedEnvironmentVariable(secretNames)) {
+                return failBeforeFirstStep(
+                    ReqloomError{ErrorCode::SchemaInvalid,
+                                 ErrorClass::Schema,
+                                 "secrets " + *shared +
+                                     ", so both would get the same value; rename one of them"});
+            }
+        }
+        std::vector<std::string> keychainNames{};
+        for (const auto& name : secretNames) {
+            if (!options.secretsFromEnvironment) {
+                keychainNames.push_back(name);
+            } else if (auto value = readSecretFromEnvironment(name, impl_->secretSources)) {
+                rctx.secrets[name] = std::move(*value);
+            } else {
+                keychainNames.push_back(name);
+            }
+        }
+        impl_->secretSources.backendAvailable =
+            impl_->deps.secrets && impl_->deps.secrets->available();
+        if (!impl_->secretSources.backendAvailable) {
+            keychainNames.clear();
+        }
         // A copied or hostile project may claim another project's id; refuse before any read.
-        if (!secretNames.empty()) {
+        if (!keychainNames.empty()) {
             if (auto trusted = checkProjectFolder(impl_->deps.trust.get(), project); !trusted) {
                 return failBeforeFirstStep(trusted.error());
             }
         }
-        for (const auto& name : secretNames) {
+        for (const auto& name : keychainNames) {
             auto key = projectSecretKey(project, name);
             if (!key) {
                 return failBeforeFirstStep(key.error());
@@ -2632,10 +2949,19 @@ std::expected<RunResult, ReqloomError> ExecutionEngine::run(const Project& proje
                 return cancelled;
             }
             if (!value) {
+                const auto variable =
+                    options.secretsFromEnvironment ? secretEnvironmentVariable(name) : std::nullopt;
                 return failBeforeFirstStep(ReqloomError{
                     ErrorCode::SecretAccessFailed,
                     ErrorClass::Auth,
-                    "secret store: failed to read '" + name + "': " + value.error().detail});
+                    "secret store: failed to read '" + name + "': " + value.error().detail +
+                        (variable ? " To supply it without the keychain, set " + *variable + "."
+                                  : std::string{})});
+            }
+            // A read can find out only while reading that no keychain is reachable (no session
+            // bus, no event loop); the run then says so. Per read, so the next run tries again.
+            if (impl_->deps.secrets->lastReadUnreachable()) {
+                impl_->secretSources.backendAvailable = false;
             }
             if (value->has_value()) {
                 rctx.secrets[name] = std::move(**value);
@@ -2644,6 +2970,47 @@ std::expected<RunResult, ReqloomError> ExecutionEngine::run(const Project& proje
     }
 
     registerResolveSecrets(rctx, ctx.secretRegistry());
+    // Desktop request evidence: each declared secret under its own name, longest value first so
+    // a value containing another is replaced whole; `$.env` values (and anything else
+    // registerResolveSecrets covers) under the plain marker after them.
+    {
+        std::vector<std::pair<std::string, std::string>> secrets(rctx.secrets.begin(),
+                                                                 rctx.secrets.end());
+        std::ranges::stable_sort(secrets, [](const auto& a, const auto& b) {
+            return a.second.size() > b.second.size();
+        });
+        for (const auto& [name, value] : secrets) {
+            auto registry = std::make_unique<SecretRegistry>();
+            registry->add(value);
+            impl_->namedSecrets.emplace_back(name, std::move(registry));
+        }
+    }
+    registerResolveSecrets(rctx, *impl_->declaredSecrets);
+
+    // Host approval (FR-15.9): from here on every request goes through the gate.
+    HostGate::Config gateConfig{};
+    gateConfig.project = &project;
+    if (const auto base = rctx.envVars.find("baseUrl"); base != rctx.envVars.end()) {
+        gateConfig.baseUrl = base->second;
+    }
+    gateConfig.registry = &ctx.secretRegistry();
+    for (const auto& value : rctx.secrets | std::views::values) {
+        // Values the registry ignores as too short are still matched as plain text; under four
+        // characters they would match almost any request.
+        if (value.size() >= 4 && !SecretRegistry::isRegistrable(value)) {
+            gateConfig.shortSecrets.push_back(value);
+        }
+    }
+    gateConfig.store = impl_->deps.hostApprovals.get();
+    impl_->gateCredentialRefs = credentialReferences(project);
+    gateConfig.approver = options.hostApprover;
+    gateConfig.approvedForRun = options.approvedHostsForRun;
+    HostGate gate{std::move(gateConfig)};
+    impl_->gate = &gate;
+    struct GateReset {
+        HostGate*& slot;
+        ~GateReset() { slot = nullptr; }
+    } const gateReset{impl_->gate};
 
     RunResult result;
     result.runId = runId;
@@ -2771,7 +3138,7 @@ std::expected<RunResult, ReqloomError> ExecutionEngine::run(const Project& proje
                     if (iter.status == StepResult::Status::Cancelled) {
                         anyCancelled = true;
                     }
-                    ctx.record(iter);
+                    ctx.record(withoutEvidence(iter));
                     result.steps.push_back(std::move(iter));
                     // A cancel always stops the fan-out. A failure stops it only
                     // when continue-on-error is off.
@@ -2820,7 +3187,7 @@ std::expected<RunResult, ReqloomError> ExecutionEngine::run(const Project& proje
                 result.steps.push_back(std::move(row));
             }
             result.steps.push_back(stepResult);
-            ctx.record(stepResult);
+            ctx.record(withoutEvidence(stepResult));
         }
 
         if (stepResult.status == StepResult::Status::Failed) {
@@ -2858,6 +3225,33 @@ std::expected<RunResult, ReqloomError> ExecutionEngine::run(const Project& proje
         }
     }
 
+    // Mask with every secret the run learned (credentials sent in later steps included), then cut.
+    if (impl_->agentOutput) {
+        finalizeStepEvidence(
+            result.steps, ctx, options.recordResponses ? options.responseBodyBytes : 0);
+    }
+    // The masked rows are what an agent may later read back (`recordedSteps`); stored before
+    // RunEnded so a run that reads as ended has its rows. Best-effort, like every history write.
+    // Events were stored as they happened, masked with the secrets known then. An agent run's
+    // stored events are masked again now, as its rows are (a value a hook made a credential in a
+    // later step included).
+    if (impl_->agentOutput && impl_->deps.history && impl_->runIdReserved) {
+        try {
+            const auto& registry = ctx.secretRegistry();
+            // NOLINTNEXTLINE(bugprone-unused-return-value)
+            (void)impl_->deps.history->rewriteEvents(
+                runId, [&registry](RunEvent& event) { redactEvent(event, registry); });
+            // NOLINTNEXTLINE(bugprone-empty-catch)
+        } catch (...) {
+        }
+    }
+    if (options.recordResponses && impl_->deps.history && impl_->runIdReserved) {
+        try {
+            result.recorded = impl_->deps.history->appendSteps(runId, result.steps).has_value();
+            // NOLINTNEXTLINE(bugprone-empty-catch)
+        } catch (...) {
+        }
+    }
     emitRunEnded(result.outcome);
     return result;
 }
@@ -2898,6 +3292,15 @@ std::expected<void, ReqloomError> ExecutionEngine::openHistory(
     return impl_->deps.history->open(dbPath);
 }
 
+std::expected<void, ReqloomError> ExecutionEngine::openHistoryReadOnly(
+    const std::filesystem::path& dbPath) {
+    if (!impl_->deps.history) {
+        return std::unexpected(ReqloomError{
+            ErrorCode::Internal, ErrorClass::Run, "engine built without a history store"});
+    }
+    return impl_->deps.history->openReadOnly(dbPath);
+}
+
 std::expected<std::vector<RunHistoryEntry>, ReqloomError> ExecutionEngine::listRuns(
     std::size_t limit) const {
     if (!impl_->deps.history) {
@@ -2918,9 +3321,20 @@ std::expected<std::vector<RunHistoryEntry>, ReqloomError> ExecutionEngine::listR
                                              std::move(row.endedAt),
                                              std::move(row.outcome),
                                              row.chainSize,
-                                             row.elapsedMs});
+                                             row.elapsedMs,
+                                             std::move(row.initiator),
+                                             row.hasRecordedSteps});
     }
     return entries;
+}
+
+std::expected<std::vector<StepResult>, ReqloomError> ExecutionEngine::recordedSteps(
+    RunId run) const {
+    if (!impl_->deps.history) {
+        return std::unexpected(ReqloomError{
+            ErrorCode::Internal, ErrorClass::Run, "engine built without a history store"});
+    }
+    return impl_->deps.history->stepsFor(run);
 }
 
 std::expected<std::vector<RunEvent>, ReqloomError> ExecutionEngine::historyEvents(RunId run) const {

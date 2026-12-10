@@ -88,8 +88,14 @@ file outside every project:
 | Linux | `$XDG_CONFIG_HOME/reqloom/projects.json`, else `~/.config/reqloom/projects.json` |
 | Windows | `%APPDATA%\Reqloom\projects.json` |
 
-Set `REQLOOM_CONFIG_DIR` to use `<that directory>/projects.json` instead — useful
-for CI and tests.
+No environment variable moves this file: it also holds the hosts you approved
+and the setting that stops the command line approving hosts, so a program that
+can set variables for the commands it runs must not be able to point Reqloom at
+a fresh, empty copy. The home directory comes from your user account, not from
+`$HOME` (Windows still uses `%APPDATA%`). A file Reqloom cannot read as a JSON
+object is treated as damaged: nothing in it counts, the command line cannot
+approve hosts, and Reqloom will not overwrite it until you repair it or move it
+aside.
 
 After that, a different folder with the same id gets no secrets. The run fails
 with `E_SECRET_ACCESS_FAILED`, and the message names both folders. What to do
@@ -127,31 +133,94 @@ security add-generic-password -s "com.reqloom.secrets" \
 Omit the value after `-w` and it prompts, keeping it out of your shell history.
 :::
 
+### On CI and in agent sandboxes: environment variables
+
+A CI runner or a cloud sandbox for an AI agent usually has no OS keychain. There,
+supply each secret to the `reqloom` CLI as an environment variable named
+`REQLOOM_SECRET_` followed by the secret's name in upper case:
+
+| Reference | Environment variable |
+| --- | --- |
+| `{{secret.ADMIN_PASSWORD}}` | `REQLOOM_SECRET_ADMIN_PASSWORD` |
+| `{{secret.stripe_key}}` | `REQLOOM_SECRET_STRIPE_KEY` |
+
+```yaml title=".github/workflows/api-tests.yml"
+- name: Run API workflow tests
+  env:
+    REQLOOM_SECRET_ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+    REQLOOM_SECRET_VENDOR_PASSWORD: ${{ secrets.VENDOR_PASSWORD }}
+  run: reqloom run refund.approve --project api-tests --format junit --output results.xml
+```
+
+In a CLI run, a `{{secret.NAME}}` is looked up in this order, and the first hit
+wins:
+
+1. The environment variable `REQLOOM_SECRET_<NAME>`.
+2. The OS keychain.
+3. Neither: the step that needs it fails with `E_VAR_UNRESOLVED`, naming the
+   secret, before anything is sent.
+
+The details:
+
+- **The desktop app never reads these variables.** It uses the keychain only, even
+  when it was started from a terminal that has `REQLOOM_SECRET_*` set, so the
+  environment can never override a value saved in Manage Secrets.
+- **Only the prefixed name is read.** A plain `ADMIN_PASSWORD` variable is never
+  consulted, so a project cannot pick up `PATH`, `HOME` or another variable that
+  happens to share a secret's name.
+- **The name is upper-cased.** `api_key` is read from `REQLOOM_SECRET_API_KEY`;
+  `REQLOOM_SECRET_api_key` is never read. Only names made of ASCII letters,
+  digits and `_` map to a variable. A secret such as `api-key` can come only from
+  the keychain; `reqloom lint` warns about it and suggests a name (`api_key`).
+- **Two names cannot share a variable.** `api_key` and `API_KEY` both map to
+  `REQLOOM_SECRET_API_KEY`. `reqloom lint` warns about the pair, and a CLI run
+  with that variable set fails before sending anything, with `E_SCHEMA_INVALID`
+  naming both secrets, rather than give both the same value.
+- **An empty variable counts as unset.** CI systems often turn a missing secret
+  into an empty string; the failure then says `REQLOOM_SECRET_<NAME> is set but
+  empty` instead of sending an empty credential.
+- **A value from the environment never touches the keychain.** That secret causes
+  no keychain read and no unlock prompt. When every secret the project uses comes
+  from the environment, the keychain is not opened at all and the project's `id:`
+  and folder are not checked, so a project without an `id:` can use secrets this
+  way.
+- **Masked like any secret.** The value is replaced by `<redacted>` in every
+  output, exactly as a keychain value is.
+
 ### How they're loaded
 
 Only the secrets your schema actually references are read, and only at the start
 of a real run. Reqloom scans your operations, environments, and actor auth,
-collects the distinct `secret.X` names, and requests exactly those. There is no
-bulk keychain dump.
+collects the distinct `secret.X` names, takes those it finds in
+`REQLOOM_SECRET_<NAME>` variables, and requests exactly the rest from the
+keychain. There is no bulk keychain dump.
 
 Two consequences worth knowing:
 
 - **Dry runs never touch the keychain.** `reqloom lint` and the desktop's chain
   preview skip secret loading entirely, so they never trigger an unlock prompt.
   Unresolved `{{secret.X}}` in a preview is expected, not a bug.
-- **A missing secret is not a keychain error.** If the keychain has no entry for
-  the name, the reference stays unresolved: an operation that uses it fails with
-  `E_VAR_UNRESOLVED` before sending, and a login that uses it is sent with the
-  reference text and usually gets a 401. Only a *backend* failure (locked
-  keychain, denied access, no keychain service) or a folder conflict raises
-  `E_SECRET_ACCESS_FAILED`.
-- **A build with no OS keychain backend reads no secrets.** Every
-  `{{secret.X}}` is then missing, and the failure says why: `no OS keychain is
-  available on this machine; {{secret.X}} cannot be read. Use a Reqloom build
-  with keychain support, or pass the value through an allowed environment
-  variable ({{$.env.NAME}}) instead.` Saving or deleting a secret in such a build
-  fails with `E_SECRET_ACCESS_FAILED` (`secret not saved: this build has no OS
-  keychain backend. …`) rather than appearing to succeed.
+- **A missing secret is not a keychain error.** If neither the environment nor
+  the keychain has the name, the reference stays unresolved: the step that uses
+  it fails with `E_VAR_UNRESOLVED` before sending — a login included, so it never
+  reaches the API as a confusing 401. The message names the variable to set:
+  `the secret 'ADMIN_PASSWORD' has no value. Set REQLOOM_SECRET_ADMIN_PASSWORD,
+  or store it with Manage Secrets in the desktop app.` (the desktop app's message
+  points at Manage Secrets only). Only a *backend* failure (locked keychain,
+  denied access) or a folder conflict raises `E_SECRET_ACCESS_FAILED`; in the CLI
+  its message also names the variable that would supply the secret without the
+  keychain.
+- **No secret backend is never silent.** When there is no keychain to read — a
+  build without keychain support, or a machine where the keychain service isn't
+  running, such as a headless Linux box — the first missing secret says so. In
+  the CLI: `no secret backend available; set REQLOOM_SECRET_ADMIN_PASSWORD or run
+  on a desktop session with a keychain.` In the desktop app, which reads no
+  environment: `no secret backend available; {{secret.ADMIN_PASSWORD}} cannot be
+  read here. Run on a desktop session with a keychain, or run the reqloom CLI with
+  REQLOOM_SECRET_ADMIN_PASSWORD set.` A keychain that could not be reached is
+  tried again on the next run. Saving or deleting a secret in a build with no
+  keychain backend fails with `E_SECRET_ACCESS_FAILED` (`secret not saved: this
+  build has no OS keychain backend. …`) rather than appearing to succeed.
 
 ### Masking
 
@@ -168,6 +237,38 @@ one exception is a captured response body, below. Masking works two ways:
   header, extracted variable, or response-body field whose name contains
   `token`, `secret`, `password`, `key`, or `auth`, are masked. This covers tokens
   in failure messages, including a failed login's response.
+- **By use, in CLI output only.** The `reqloom` CLI can be read by an AI agent,
+  so it masks more than the desktop app. The desktop app and run history show
+  exactly what they always did; everything below applies only to CLI output.
+  - *Field names.* Besides the names above, any response field or extracted
+    variable whose name contains `authorization`, `cookie`, `token`, `secret`,
+    `password`, `passwd`, `apikey`, `accesskey`, `privatekey`, `credential`,
+    `session`, `bearer` or `jwt`, or is exactly `auth` or `key` — so `jwt` and
+    `session_id` are masked even when the run never sends them.
+  - *Extractions the project sends as credentials.* An extraction is masked from
+    the moment it is extracted when any template in the project places it in a
+    credential position: a header the display policy masks or that has a
+    credential name (`Authorization`, `X-Auth-Key`,
+    `Ocp-Apim-Subscription-Key`, `Authentication`, …), a query parameter with a
+    credential name (including `key` and `auth`), a request-body field with a
+    credential name (but not one named exactly `key` or `auth`, or ending in
+    `type` or `hint`, such as `{"Key": "Environment"}` or `token_type_hint`), inline
+    auth, or an actor's login, refresh or injected headers.
+  - *Values actually sent* in those positions (the token after `Bearer`, the user
+    and password inside `Basic`), as a backstop for values a hook sets.
+  - *Cookies.* Every cookie value a request sends or a response sets with
+    `Set-Cookie`, whatever its name: no name reliably tells a session cookie
+    from a preference, and missing a session cookie would leak it.
+  - *Escaped secrets.* A secret containing `"` or `\` is still found inside a JSON
+    response, which carries it escaped.
+  - *Keys stay.* Only values are replaced; a JSON key is never rewritten.
+
+  So a session id extracted as `sid` from `$.data.sid` and sent as
+  `Authorization: Bearer {{session.sid}}` never appears in `reqloom run` output,
+  neither in the response it came from nor in its `extracted` entry, while
+  `keyword`, `author` or a `Key`/`Value` tag keep their values readable.
+
+Values shorter than 6 characters are not masked by value.
 
 :::caution[Captured bodies are stored as received]
 With **Capture bodies** on in the desktop app, a captured response body is shown,
@@ -175,8 +276,9 @@ and saved in run history, exactly as the API sent it — tokens included, and th
 includes a login's response. Headers, URLs, failure messages and extracted
 values stay masked. The run history file then holds those tokens in clear text.
 The desktop app turns Capture bodies **on** when it starts; untick it before
-running against an API whose responses carry real credentials. The CLI never
-captures bodies.
+running against an API whose responses carry real credentials. The CLI shows
+response bodies only in `reqloom run --format json`, and there they are always
+masked with the CLI rules above; no flag turns that off.
 :::
 
 ### Failure messages
@@ -259,6 +361,147 @@ list there
 schema quietly reading `AWS_SECRET_ACCESS_KEY` — not against a project that was
 edited to add a name. Prefer `!secret` on developer machines and `{{$.env.X}}`
 only where a CI secret store is already doing the work.
+
+## Hosts that may receive credentials
+
+A project names its hosts in files anyone can edit, an AI agent included. So
+Reqloom sends an actor's credentials, a secret or a session cookie to a host
+only after **you** have approved that host for that project. The project file
+can never approve a host by itself.
+
+### What needs approval
+
+Whether a request carries a credential is decided first from what the operation
+**refers to**, then from the bytes about to be sent, so a transformed value
+(`{{$.hex.encode(secret.KEY)}}`) or a hook's rewrite still counts. A request
+needs an approved host when:
+
+- it is sent as an actor (an operation run as the actor, its sign-in, refresh,
+  or OAuth2 token request), or its templates use any actor's values
+  (`{{admin.access_token}}`), even through a `$.` function;
+- its templates or its pre-request hook use a `{{secret.X}}` (from the keychain
+  or from `REQLOOM_SECRET_<NAME>`), a `{{$.env.X}}`, an environment value that is
+  a secret, inline or default auth, or a value the project sends as a credential
+  elsewhere;
+- it uploads a local file (`body_form` `@path`): any file, since it can hold
+  anything; the question names the file;
+- it carries a `Cookie` header, or a header, query parameter or body field whose
+  name looks like a credential (`Authorization`, `X-Api-Key`, `key`, `password`,
+  `token`, …), or the value of a secret or session token anywhere;
+- it presents a client certificate.
+
+A request that carries none of these, such as a public `GET`, needs no approval,
+so in a chain such steps before the first refused one are still sent. Secret
+values shorter than 4 characters cannot be recognised by value.
+
+### How hosts are compared
+
+A host is approved as `scheme://host:port`: `https://API.example.com/v1` is
+`https://api.example.com:443`, `http://127.0.0.1:3000` is
+`http://127.0.0.1:3000`. Approving `https://` never covers `http://` on the same
+host, even on the same port. The name is compared without case and without a
+trailing dot. An IP address is compared as the URL parser normalises it
+(`127.1` is `127.0.0.1`; an IPv6 zone is ignored). A name with non-ASCII
+characters cannot be approved: write it in its `xn--` form. There are no
+wildcards. `localhost` and `127.0.0.1` are different hosts, and neither is
+approved automatically.
+
+For an `https://` host, a request that turns TLS verification off
+(`tls_verify: false`) or trusts a certificate authority the project names
+(`ca_bundle`) is a separate question even when the host is approved, since
+someone in between could read the credential. Without a terminal it is
+refused.
+
+### Restricting an actor: `allowed_hosts`
+
+```yaml title="actors/vendor.yaml"
+vendor:
+  auth:
+    strategy: oauth2_client_credentials
+    token_url: https://auth.example.com/oauth/token
+    client_id: shop
+    client_secret: "{{secret.VENDOR_CLIENT_SECRET}}"
+  allowed_hosts:
+    - api.example.com          # any port
+    - auth.example.com:443     # this port only
+```
+
+An actor's credentials, and any request that uses its values, go only to the
+hosts in its `allowed_hosts` (host and optional port, no scheme). Without the
+list, they go only to the host of the environment's `baseUrl`. The list can only
+restrict: each host on it still needs your approval, and a host not on it is
+refused without asking. An actor whose `token_url` or sign-in is on a different
+host than `baseUrl` must therefore list both.
+
+### Where approvals are kept
+
+In your user settings, next to the record of which folder owns each project id
+(`projects.json` in Reqloom's config folder, which no environment variable
+moves), keyed by the project's `id:`. A project needs an `id:` to be approved. A copy of
+a project in another folder that claims the same id does not inherit the
+approvals.
+
+### Redirects, hooks and token URLs
+
+The check runs on the request as it is finally sent, so a pre-request hook that
+rewrites the URL, or a `token_url` on another host, is checked like anything
+else. It runs again before every redirect hop. When the request carried a
+credential and a redirect goes to another scheme, host or port:
+
+- every header the project, an actor or a hook set is dropped, custom
+  credential headers such as `X-Api-Key` included, even when the next host is
+  approved. Only libcurl's own `User-Agent`, `Accept`, `Accept-Encoding` and
+  `Connection` go on, plus `Content-Type` when a 307 or 308 keeps the body;
+- a hop that keeps the body (307, 308), or whose URL repeats a path segment or
+  query value of the original request (compared after percent-decoding; values
+  of 8 characters or more), keeps the credential status: its host must be
+  allowed and approved, or the step fails before the hop is sent;
+- any other hop, such as a plain `GET` to a download host, is followed.
+
+A redirect to the same scheme, host and port keeps every header.
+
+### Approving a host
+
+- **Desktop app:** the first time a run needs a host, the app asks, showing the
+  project, the host and what would be sent. **Approve and send** remembers the
+  answer; **Don't send** (the default) fails that step. Approved hosts are listed
+  in **Manage Secrets**, where each can be revoked.
+- **Command line at a terminal:** `reqloom run` asks the same question and waits
+  for `yes` or `no`. `reqloom hosts approve <host>` approves one ahead of time,
+  after asking yes or no.
+- **No terminal (an agent, CI, a pipe):** nothing is asked and nothing is
+  assumed. The step fails with `E_HOST_NOT_APPROVED` before anything is sent,
+  naming the host and how to approve it.
+- **CI:** set `REQLOOM_APPROVED_HOSTS` in the pipeline to a comma-separated list
+  of hosts, each `[http://|https://]host[:port]`; no scheme means `https`, no
+  port the scheme's default (`api.example.com` is `https://api.example.com:443`;
+  a local server is `http://127.0.0.1:3000`). It approves them for that run only
+  and is never stored. It still respects `allowed_hosts`, and it cannot approve
+  TLS verification being off or a project-named certificate authority.
+
+### Letting only the desktop app approve
+
+An AI agent that runs commands may run them in a pseudo-terminal and answer the
+prompt, or set `REQLOOM_APPROVED_HOSTS` itself. On a machine where agents run,
+turn approval from the command line off: untick **Let the reqloom command line
+approve hosts** in **Manage Secrets**, or run `reqloom hosts cli-approval off`.
+The terminal prompt, `reqloom hosts approve` and `REQLOOM_APPROVED_HOSTS` then
+approve nothing, and only the desktop app can. Turning it back on is possible
+only in the app.
+
+This lowers the risk; it does not rule it out. The setting is a file in your
+user account, and any program running as you, an agent included, can edit or
+delete that file. A pseudo-terminal also looks like a terminal to `reqloom`,
+so a program driving one can answer the prompt. Nothing here can prove that a
+person answered.
+
+### After upgrading
+
+Projects that ran before host approval existed have no approved hosts. The
+first run asks once per host, including the `baseUrl` host. A CI pipeline needs
+`REQLOOM_APPROVED_HOSTS` added before its next run. An actor whose sign-in or
+`token_url` is on a different host than `baseUrl` is not asked about: it fails
+with `E_HOST_NOT_APPROVED` until that host is listed in its `allowed_hosts`.
 
 ## Transport
 

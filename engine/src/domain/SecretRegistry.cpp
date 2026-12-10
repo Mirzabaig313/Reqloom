@@ -16,6 +16,34 @@ namespace reqloom::engine {
 
 namespace {
 
+/// `value` as it appears inside a JSON string: `"`, `\` and control bytes escaped.
+[[nodiscard]] std::string jsonEscaped(std::string_view value) {
+    std::string out{};
+    out.reserve(value.size());
+    for (const char c : value) {
+        switch (c) {
+            case '"':
+                out += "\\\"";
+                break;
+            case '\\':
+                out += "\\\\";
+                break;
+            case '\n':
+                out += "\\n";
+                break;
+            case '\r':
+                out += "\\r";
+                break;
+            case '\t':
+                out += "\\t";
+                break;
+            default:
+                out.push_back(c);
+        }
+    }
+    return out;
+}
+
 // Words that are long enough to register but appear in ordinary text; a
 // "secret" equal to one of them would shred every event.
 constexpr std::array<std::string_view, 4> kCommonWords = {
@@ -95,6 +123,26 @@ void SecretRegistry::add(std::string_view value) {
     addPatternLocked(stripPadding(base64Url(b64)));
     addPatternLocked(stripPadding(b64));
     addPatternLocked(std::move(b64));
+    if (jsonEscaped_) {
+        addPatternLocked(jsonEscaped(value));
+    }
+}
+
+std::size_t SecretRegistry::longestPattern() const {
+    const std::shared_lock lock(mutex_);
+    return longestPattern_;
+}
+
+void SecretRegistry::enableJsonEscapedSpellings() {
+    const std::unique_lock lock(mutex_);
+    if (jsonEscaped_) {
+        return;
+    }
+    jsonEscaped_ = true;
+    const std::vector<std::string> known{patterns_.begin(), patterns_.end()};
+    for (const auto& pattern : known) {
+        addPatternLocked(jsonEscaped(pattern));
+    }
 }
 
 void SecretRegistry::addPatternLocked(std::string pattern) {
@@ -107,10 +155,31 @@ void SecretRegistry::addPatternLocked(std::string pattern) {
     bucket.insert(pos, pattern);
     shortestPattern_ =
         shortestPattern_ == 0 ? pattern.size() : std::min(shortestPattern_, pattern.size());
+    longestPattern_ = std::max(longestPattern_, pattern.size());
     patterns_.insert(std::move(pattern));
 }
 
+bool SecretRegistry::containsAny(std::string_view text) const {
+    const std::shared_lock lock(mutex_);
+    if (patterns_.empty() || text.size() < shortestPattern_) {
+        return false;
+    }
+    for (std::size_t i{}; i + shortestPattern_ <= text.size(); ++i) {
+        for (const auto& pattern : byFirstByte_.at(static_cast<unsigned char>(text[i]))) {
+            if (pattern.size() <= text.size() - i &&
+                text.compare(i, pattern.size(), pattern) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 std::string SecretRegistry::redact(std::string_view text) const {
+    return redact(text, kRedactedValueMarker);
+}
+
+std::string SecretRegistry::redact(std::string_view text, std::string_view marker) const {
     const std::shared_lock lock(mutex_);
     if (patterns_.empty() || text.size() < shortestPattern_) {
         return std::string{text};
@@ -145,7 +214,7 @@ std::string SecretRegistry::redact(std::string_view text) const {
         if (!covered[i]) {
             out.push_back(text[i]);
         } else if (i == 0 || !covered[i - 1]) {
-            out.append(kRedactedValueMarker);
+            out.append(marker);
         }
     }
     return out;

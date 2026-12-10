@@ -1,6 +1,7 @@
 // Factories — concrete-implementation factory entry points.
 #include <reqloom/engine/Factories.h>
 #include <reqloom/engine/Hook.h>
+#include <reqloom/engine/HostApproval.h>
 #include <reqloom/engine/ProjectTrustStore.h>
 
 #include "ImportFromApidog.h"
@@ -28,6 +29,7 @@
 #include "../infrastructure/secrets/FileProjectTrustStore.h"
 #include "../infrastructure/secrets/KeychainSecretStore.h"
 #include "../infrastructure/secrets/SecretStore.h"
+#include "../infrastructure/storage/HistoryLocation.h"
 #include "../infrastructure/storage/HistoryStore.h"
 #include "../infrastructure/storage/SqliteHistoryStore.h"
 #include "../infrastructure/typings/StaticHookTypingsEmitter.h"
@@ -108,6 +110,11 @@ std::expected<std::filesystem::path, ReqloomError> defaultProjectTrustStorePath(
     return FileProjectTrustStore::defaultPath();
 }
 
+std::expected<std::filesystem::path, ReqloomError> defaultHistoryDatabasePath(
+    const std::filesystem::path& projectRoot) {
+    return historyDatabasePathFor(projectRoot);
+}
+
 std::unique_ptr<ProjectTrustStore> makeFileProjectTrustStore() {
     auto path = FileProjectTrustStore::defaultPath();
     if (!path) {
@@ -117,6 +124,18 @@ std::unique_ptr<ProjectTrustStore> makeFileProjectTrustStore() {
 }
 
 std::unique_ptr<ProjectTrustStore> makeFileProjectTrustStore(const std::filesystem::path& file) {
+    return std::make_unique<FileProjectTrustStore>(file);
+}
+
+std::unique_ptr<HostApprovalStore> makeFileHostApprovalStore() {
+    auto path = FileProjectTrustStore::defaultPath();
+    if (!path) {
+        return std::make_unique<FileProjectTrustStore>(path.error());
+    }
+    return std::make_unique<FileProjectTrustStore>(std::move(*path));
+}
+
+std::unique_ptr<HostApprovalStore> makeFileHostApprovalStore(const std::filesystem::path& file) {
     return std::make_unique<FileProjectTrustStore>(file);
 }
 
@@ -137,6 +156,7 @@ ExecutionEngine::Dependencies makeDefaultDependencies() {
         makeQuickJsHookRunner(),
     };
     deps.trust = makeFileProjectTrustStore();
+    deps.hostApprovals = makeFileHostApprovalStore();
     return deps;
 }
 

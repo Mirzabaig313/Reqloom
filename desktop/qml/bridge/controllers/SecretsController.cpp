@@ -4,6 +4,8 @@
 
 #include "application/ProjectModel.h"
 
+#include <reqloom/engine/Factories.h>
+
 namespace reqloom::desktop::qml {
 
 int SecretListModel::rowCount(const QModelIndex& parent) const {
@@ -30,13 +32,46 @@ QVariant SecretListModel::data(const QModelIndex& index, int role) const {
             return QStringLiteral("unknown");
         case DetailRole:
             return entry.detail;
+        case RevealedRole:
+        case RevealedValueRole:
+        case RevealMessageRole: {
+            const RevealState* state = reveal_ != nullptr ? reveal_->state(entry.name) : nullptr;
+            if (role == RevealedRole) {
+                return state != nullptr && state->shown;
+            }
+            if (state == nullptr) {
+                return QString{};
+            }
+            return role == RevealedValueRole ? state->value : state->message;
+        }
         default:
             return {};
     }
 }
 
+void SecretListModel::revealChanged(const QString& name) {
+    const int row = rowForName(name);
+    if (row >= 0) {
+        const QModelIndex at = index(row);
+        emit dataChanged(at, at, {RevealedRole, RevealedValueRole, RevealMessageRole});
+    }
+}
+
+void SecretListModel::allRevealsChanged() {
+    if (!entries_.isEmpty()) {
+        emit dataChanged(index(0),
+                         index(static_cast<int>(entries_.size()) - 1),
+                         {RevealedRole, RevealedValueRole, RevealMessageRole});
+    }
+}
+
 QHash<int, QByteArray> SecretListModel::roleNames() const {
-    return {{NameRole, "name"}, {StatusRole, "status"}, {DetailRole, "detail"}};
+    return {{NameRole, "name"},
+            {StatusRole, "status"},
+            {DetailRole, "detail"},
+            {RevealedRole, "revealed"},
+            {RevealedValueRole, "revealedValue"},
+            {RevealMessageRole, "revealMessage"}};
 }
 
 int SecretListModel::rowForName(const QString& name) const {
@@ -60,7 +95,37 @@ void SecretListModel::clear() {
     endResetModel();
 }
 
-SecretsController::SecretsController(QObject* parent) : QObject(parent) {}
+SecretsController::SecretsController(QObject* parent)
+    : QObject(parent), hostApprovals_(engine::makeFileHostApprovalStore()) {
+    list_.setReveal(&reveal_);
+}
+
+void SecretsController::toggleReveal(const QString& name) {
+    if (project_ == nullptr || !project_->hasProject()) {
+        return;
+    }
+    (void)reveal_.toggle(*project_, name);
+    list_.revealChanged(name);
+}
+
+void SecretsController::hideRevealed() {
+    reveal_.hideAll();
+    list_.allRevealsChanged();
+}
+
+QVariantMap SecretsController::readStoredValue(const QString& name) const {
+    // The request panel asks without opening the dialog: always the project open now.
+    const ProjectModel* project = AppController::create(nullptr, nullptr)->projectRaw();
+    if (project == nullptr || !project->hasProject()) {
+        return {{QStringLiteral("shown"), false},
+                {QStringLiteral("value"), QString{}},
+                {QStringLiteral("message"), QStringLiteral("No project is open.")}};
+    }
+    const RevealState state = reveal_.read(*project, name);
+    return {{QStringLiteral("shown"), state.shown},
+            {QStringLiteral("value"), state.value},
+            {QStringLiteral("message"), state.message}};
+}
 
 SecretsController::~SecretsController() = default;
 
@@ -72,6 +137,8 @@ void SecretsController::refresh() {
 }
 
 void SecretsController::reloadList() {
+    // A reload can change the project or its folder: nothing stays shown across it.
+    reveal_.hideAll();
     QString conflict;
     QString folder;
     if (project_ == nullptr || !project_->hasProject()) {
@@ -85,10 +152,54 @@ void SecretsController::reloadList() {
         folderConflict_ = conflict;
         emit folderConflictChanged();
     }
+    QStringList hosts;
+    if (project_ != nullptr && project_->hasProject()) {
+        if (auto approved = hostApprovals_->approvedHosts(project_->project())) {
+            for (const auto& host : *approved) {
+                hosts.append(QString::fromStdString(host));
+            }
+        }
+    }
+    if (hosts != approvedHosts_) {
+        approvedHosts_ = hosts;
+        emit approvedHostsChanged();
+    }
     if (folder != currentFolder_) {
         currentFolder_ = folder;
         emit currentFolderChanged();
     }
+}
+
+bool SecretsController::cliHostApproval() const {
+    return hostApprovals_->cliApprovalAllowed().value_or(false);
+}
+
+void SecretsController::setCliHostApproval(const bool allowed) {
+    if (allowed == cliHostApproval()) {
+        return;
+    }
+    if (auto done = hostApprovals_->setCliApprovalAllowed(allowed); !done) {
+        setLastError(QStringLiteral("Couldn't change the setting: %1")
+                         .arg(QString::fromStdString(done.error().detail)));
+        return;
+    }
+    emit cliHostApprovalChanged();
+}
+
+bool SecretsController::revokeHost(const QString& host) {
+    if (project_ == nullptr || !project_->hasProject()) {
+        return false;
+    }
+    if (auto done = hostApprovals_->revoke(project_->project(), host.toStdString()); !done) {
+        setLastError(QStringLiteral("Couldn't revoke %1: %2")
+                         .arg(host, QString::fromStdString(done.error().detail)));
+        return false;
+    }
+    setLastError({});
+    reloadList();
+    emit notify(QStringLiteral("%1 no longer receives this project's credentials.").arg(host),
+                false);
+    return true;
 }
 
 void SecretsController::setLastError(const QString& error) {

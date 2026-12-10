@@ -138,7 +138,7 @@ Reqloom's difference is that dependencies are **declared on the endpoint**, not
 scripted per scenario. Declare `refund.approve` needs `refund.request` once, and
 every chain that passes through it gets the ordering for free.
 
-Full breakdown on the [landing page](/).
+Full breakdown: [Reqloom compared with other API tools](/start/compare/).
 
 ## Next
 
