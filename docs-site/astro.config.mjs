@@ -131,6 +131,17 @@ export default defineConfig({
                         { label: "What is Reqloom?", slug: "start/overview" },
                         { label: "Installation", slug: "start/install" },
                         { label: "5-minute tour", slug: "start/tour" },
+                        { label: "Compared with other tools", slug: "start/compare" },
+                        { label: "reqloom.tech", link: "https://reqloom.tech/" },
+                    ],
+                },
+                {
+                    label: "Guides",
+                    items: [
+                        {
+                            label: "Chain API requests",
+                            slug: "guides/chain-api-requests",
+                        },
                     ],
                 },
                 {

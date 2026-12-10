@@ -11,6 +11,7 @@
 [![CI: engine and desktop app](https://github.com/Mirzabaig313/Reqloom/actions/workflows/ci-desktop.yml/badge.svg?branch=main)](https://github.com/Mirzabaig313/Reqloom/actions/workflows/ci-desktop.yml)
 [![Release: CLI](https://github.com/Mirzabaig313/Reqloom/actions/workflows/release-cli.yml/badge.svg)](https://github.com/Mirzabaig313/Reqloom/actions/workflows/release-cli.yml)
 [![Release: desktop app](https://github.com/Mirzabaig313/Reqloom/actions/workflows/release-desktop.yml/badge.svg)](https://github.com/Mirzabaig313/Reqloom/actions/workflows/release-desktop.yml)
+[![Website](https://img.shields.io/badge/website-reqloom.tech-2496ED.svg)](https://reqloom.tech/)
 [![Docs](https://img.shields.io/badge/docs-online-2496ED.svg)](https://docs.reqloom.tech/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/Mirzabaig313/Reqloom?include_prereleases&label=download)](https://github.com/Mirzabaig313/Reqloom/releases)
