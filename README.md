@@ -11,8 +11,8 @@
 [![CI: engine and desktop app](https://github.com/Mirzabaig313/Reqloom/actions/workflows/ci-desktop.yml/badge.svg?branch=main)](https://github.com/Mirzabaig313/Reqloom/actions/workflows/ci-desktop.yml)
 [![Release: CLI](https://github.com/Mirzabaig313/Reqloom/actions/workflows/release-cli.yml/badge.svg)](https://github.com/Mirzabaig313/Reqloom/actions/workflows/release-cli.yml)
 [![Release: desktop app](https://github.com/Mirzabaig313/Reqloom/actions/workflows/release-desktop.yml/badge.svg)](https://github.com/Mirzabaig313/Reqloom/actions/workflows/release-desktop.yml)
-[![Website](https://img.shields.io/badge/website-reqloom.tech-2496ED.svg)](https://reqloom.tech/)
-[![Docs](https://img.shields.io/badge/docs-online-2496ED.svg)](https://docs.reqloom.tech/)
+[![Website](https://img.shields.io/badge/website-reqloom.dev-2496ED.svg)](https://reqloom.dev/)
+[![Docs](https://img.shields.io/badge/docs-online-2496ED.svg)](https://docs.reqloom.dev/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/Mirzabaig313/Reqloom?include_prereleases&label=download)](https://github.com/Mirzabaig313/Reqloom/releases)
 
@@ -43,11 +43,11 @@ run a chain and you watch it live in the app. See [Coming next](#coming-next).
 ⌨️ **CLI** (from v0.1.2), for your terminal, CI and coding agents:
 
 ```bash
-curl -fsSL https://reqloom.tech/install.sh | sh          # macOS, Linux
-irm https://reqloom.tech/install.ps1 | iex               # Windows PowerShell
+curl -fsSL https://reqloom.dev/install.sh | sh          # macOS, Linux
+irm https://reqloom.dev/install.ps1 | iex               # Windows PowerShell
 ```
 
-The CLI and the desktop app are released together and always carry the same version. Details and limits: [Installation](https://docs.reqloom.tech/start/install/).
+The CLI and the desktop app are released together and always carry the same version. Details and limits: [Installation](https://docs.reqloom.dev/start/install/).
 
 ## Why Reqloom
 
@@ -461,7 +461,7 @@ Formatting is checked by the pre-push check, not by CI, using
 ## Documentation
 
 Full documentation — schema reference, auth strategies, polling, hooks, and the
-CLI guide — lives at **[docs.reqloom.tech](https://docs.reqloom.tech/)**.
+CLI guide — lives at **[docs.reqloom.dev](https://docs.reqloom.dev/)**.
 
 The site is built from `docs-site/` (Astro Starlight). To run it locally:
 

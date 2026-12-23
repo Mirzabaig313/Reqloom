@@ -34,7 +34,7 @@ other than `import`.
 with the desktop app and always carries the same version.
 
 ```bash
-curl -fsSL https://reqloom.tech/install.sh | sh
+curl -fsSL https://reqloom.dev/install.sh | sh
 reqloom --help
 ```
 

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs the Reqloom CLI:
 #
-#   curl -fsSL https://reqloom.tech/install.sh | sh
+#   curl -fsSL https://reqloom.dev/install.sh | sh
 #
 # It downloads the archive for this system from the GitHub release, checks its
 # SHA-256, unpacks it into ~/.reqloom/<version>/ and links ~/.local/bin/reqloom.
@@ -19,7 +19,7 @@
 set -eu
 
 REPO_URL="https://github.com/Mirzabaig313/Reqloom"
-BUILD_PAGE="https://docs.reqloom.tech/dev/building/"
+BUILD_PAGE="https://docs.reqloom.dev/dev/building/"
 
 say() { printf '%s\n' "$*"; }
 die() {

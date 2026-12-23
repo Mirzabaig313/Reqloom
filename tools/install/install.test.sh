@@ -106,7 +106,7 @@ rm -rf "$root"
 
 fresh; make_release "$root" v9.9.9 9.9.9
 run_install "$root" v9.9.9 REQLOOM_TEST_UNAME="Darwin x86_64"
-if [ $status -eq 1 ] && echo "$output" | grep -qF "https://docs.reqloom.tech/dev/building/" && [ ! -e "$root/install" ]; then ok; else fail unsupported_system_names_the_build_page; fi
+if [ $status -eq 1 ] && echo "$output" | grep -qF "https://docs.reqloom.dev/dev/building/" && [ ! -e "$root/install" ]; then ok; else fail unsupported_system_names_the_build_page; fi
 rm -rf "$root"
 
 fresh; make_release "$root" v9.9.9 9.9.9
@@ -118,7 +118,7 @@ rm -rf "$root"
 fresh; make_broken_release "$root" v9.9.9
 run_install "$root" v9.9.9
 if [ $status -eq 1 ] && echo "$output" | grep -q "does not start" && echo "$output" | grep -q "glibc 2.31" &&
-  echo "$output" | grep -qF "https://docs.reqloom.tech/dev/building/" &&
+  echo "$output" | grep -qF "https://docs.reqloom.dev/dev/building/" &&
   [ ! -e "$root/bin/reqloom" ] && [ -z "$(ls -A "$root/install" 2> /dev/null)" ]; then ok; else fail a_binary_that_cannot_start_is_not_installed; fi
 rm -rf "$root"
 

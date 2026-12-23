@@ -92,7 +92,7 @@ Remove-Item $root -Recurse -Force
 $root = New-Root; New-FakeRelease $root 'v9.9.9'
 $r = Invoke-Install $root 'v9.9.9' @{ REQLOOM_TEST_ARCH = 'ARM64' }
 Assert-Case 'unsupported_cpu_names_the_build_page' ((-not $r.Ok) -and
-    ($r.Output -match [regex]::Escape('https://docs.reqloom.tech/dev/building/')) -and
+    ($r.Output -match [regex]::Escape('https://docs.reqloom.dev/dev/building/')) -and
     (-not (Test-Path (Join-Path $root 'install')))) $r
 Remove-Item $root -Recurse -Force
 
