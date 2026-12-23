@@ -4,11 +4,11 @@ import starlight from "@astrojs/starlight";
 import remarkBaseLinks from "./src/plugins/remark-base-links.mjs";
 
 // Site URL is set per-deploy via the SITE/BASE env vars (see deploy-docs.yml).
-// Defaults target the custom domain https://docs.reqloom.tech/ (served from the root)
+// Defaults target the custom domain https://docs.reqloom.dev/ (served from the root)
 // so a local or non-CI build produces the same links as production.
 // To build for a GitHub project page instead, override:
 //   SITE = https://<user>.github.io   BASE = /<repo>/
-const site = process.env.SITE ?? "https://docs.reqloom.tech";
+const site = process.env.SITE ?? "https://docs.reqloom.dev";
 const base = process.env.BASE ?? "/";
 
 const description =
@@ -132,7 +132,7 @@ export default defineConfig({
                         { label: "Installation", slug: "start/install" },
                         { label: "5-minute tour", slug: "start/tour" },
                         { label: "Compared with other tools", slug: "start/compare" },
-                        { label: "reqloom.tech", link: "https://reqloom.tech/" },
+                        { label: "reqloom.dev", link: "https://reqloom.dev/" },
                     ],
                 },
                 {

@@ -1,6 +1,6 @@
 # Installs the Reqloom CLI on Windows:
 #
-#   irm https://reqloom.tech/install.ps1 | iex
+#   irm https://reqloom.dev/install.ps1 | iex
 #
 # It downloads the archive from the GitHub release, checks its SHA-256, unpacks
 # it into %LOCALAPPDATA%\Reqloom\<version>\ and writes a reqloom.cmd launcher in
@@ -21,7 +21,7 @@ function Install-Reqloom {
     $ProgressPreference = 'SilentlyContinue'
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $repoUrl = 'https://github.com/Mirzabaig313/Reqloom'
-    $buildPage = 'https://docs.reqloom.tech/dev/building/'
+    $buildPage = 'https://docs.reqloom.dev/dev/building/'
 
     $arch = if ($env:REQLOOM_TEST_ARCH) { $env:REQLOOM_TEST_ARCH } else { $env:PROCESSOR_ARCHITECTURE }
     if ($arch -ne 'AMD64') {

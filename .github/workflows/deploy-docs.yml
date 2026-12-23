@@ -49,12 +49,12 @@ jobs:
             npm install --no-audit --no-fund
           fi
 
-      # Docs are served from the custom domain docs.reqloom.tech (see docs-site/public/CNAME
+      # Docs are served from the custom domain docs.reqloom.dev (see docs-site/public/CNAME
       # and Settings → Pages → Custom domain), so everything lives at the root.
       - name: Build
         working-directory: docs-site
         env:
-          SITE: https://docs.reqloom.tech
+          SITE: https://docs.reqloom.dev
           BASE: /
         run: npm run build
 

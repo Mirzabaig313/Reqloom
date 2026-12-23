@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://docs.reqloom.tech/sitemap-index.xml
+Sitemap: https://docs.reqloom.dev/sitemap-index.xml

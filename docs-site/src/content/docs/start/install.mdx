@@ -25,12 +25,12 @@ Available from v0.1.2.
 <Tabs>
     <TabItem label="macOS and Linux">
         ```bash
-        curl -fsSL https://reqloom.tech/install.sh | sh
+        curl -fsSL https://reqloom.dev/install.sh | sh
         ```
     </TabItem>
     <TabItem label="Windows (PowerShell)">
         ```powershell
-        irm https://reqloom.tech/install.ps1 | iex
+        irm https://reqloom.dev/install.ps1 | iex
         ```
     </TabItem>
 </Tabs>
@@ -55,7 +55,7 @@ anything if they differ. It needs no `sudo` or administrator rights.
 | To | Do |
 | --- | --- |
 | Upgrade | Run the same command again |
-| Install a specific version | `curl -fsSL https://reqloom.tech/install.sh \| REQLOOM_VERSION=v0.1.2 sh` |
+| Install a specific version | `curl -fsSL https://reqloom.dev/install.sh \| REQLOOM_VERSION=v0.1.2 sh` |
 | Install somewhere else | Set `REQLOOM_INSTALL_DIR` and, on macOS and Linux, `REQLOOM_BIN_DIR` |
 | Leave `PATH` alone on Windows | Set `REQLOOM_NO_PATH=1` |
 | Uninstall | Delete `~/.reqloom` and `~/.local/bin/reqloom` (Windows: delete `%LOCALAPPDATA%\Reqloom` and remove its `bin` folder from `PATH`) |
